@@ -602,6 +602,7 @@ impl VoiceInner {
                 msg_start: 0,
                 first_delta_seen: false,
                 decision_logged: false,
+                leak_dropped: false,
                 saw_tool_calls: false,
                 speak_opt_in: false,
             }),
@@ -630,8 +631,18 @@ impl VoiceInner {
         // turn as silent/empty so nothing is spoken or persisted. One that
         // followed speech was dropped on its own as it streamed; what was
         // said before it stands.
-        if st.leaked() && !st.spoke {
-            return None;
+        if st.leaked() {
+            // A leaked `silent` call leading the turn is her choosing
+            // silence. Any other leak, or one after speech has gone out, is
+            // a leak: the turn did (or meant to) respond.
+            if st.gate.decided() == Some(StreamDecision::Silent) && !st.spoke {
+                self.log_silent(&scope.turn_id, channel_id);
+            } else {
+                self.log_leak(&scope.turn_id, channel_id);
+            }
+            if !st.spoke {
+                return None;
+            }
         }
         // A silent turn (no call opted into speech) persists nothing — unless
         // audio already went out, which cannot be recalled: what was said has to
@@ -669,7 +680,15 @@ impl VoiceInner {
         }
         // Belt-and-suspenders: strip any leaked leading block from the persisted
         // string too (the streaming gate already kept it out of TTS).
-        Some(guard_leaked_content(&st.accumulated))
+        let said = guard_leaked_content(&st.accumulated);
+        let leak_dropped = st.leak_dropped;
+        drop(st);
+        // A leak beside a tool call and then nothing at all: a quiet turn,
+        // not an empty reply.
+        if leak_dropped && said.trim().is_empty() {
+            return None;
+        }
+        Some(said)
     }
 
     fn next_filler_phrase(&self) -> String {
@@ -841,6 +860,7 @@ impl VoiceToolState {
     /// message still ends the turn silent.
     fn start_message_after_leak(&mut self) {
         self.drop_leaked_text();
+        self.leak_dropped = true;
         self.gate = StreamGate::new();
         self.gate_open = false;
         self.msg_start = self.accumulated.len();
@@ -897,6 +917,8 @@ struct VoiceToolState {
     msg_start: usize,
     first_delta_seen: bool,
     decision_logged: bool,
+    /// A leaked call beside a tool call was dropped earlier this turn.
+    leak_dropped: bool,
     /// The turn has called at least one tool.
     saw_tool_calls: bool,
     /// Some call passed `silent: false` — latches for the turn.
@@ -942,16 +964,13 @@ impl AgenticHooks for VoiceToolHooks<'_> {
                 // A leaked `silent` call leading the turn is her choosing
                 // silence. After speech has gone out it is a leak like any
                 // other: the turn did respond.
-                StreamDecision::Silent if !st.spoke => {
-                    self.inner.log_silent(&self.scope.turn_id, self.channel_id);
-                    st.drop_leaked_text();
-                    return;
-                }
                 StreamDecision::Silent | StreamDecision::Suppress => {
-                    // Leaked tool-call block (issue #109): drop the buffered
-                    // text; the latched gate decision keeps the rest of the
-                    // turn out of TTS and the persisted turn.
-                    self.inner.log_leak(&self.scope.turn_id, self.channel_id);
+                    // A leaked call (issue #109): drop the buffered text; the
+                    // latched gate decision keeps the rest of the message
+                    // out of TTS and the persisted turn. What it means for
+                    // the turn (her choosing silence, or a stray leak beside
+                    // a real call or after speech) is logged once the
+                    // message is complete.
                     st.drop_leaked_text();
                     return;
                 }
@@ -1023,6 +1042,7 @@ impl AgenticHooks for VoiceToolHooks<'_> {
                 // A tool call leaked as text beside a real one: the leak was
                 // dropped as it streamed, and the reply written after the
                 // tool is a new message with its own check.
+                self.inner.log_leak(&self.scope.turn_id, self.channel_id);
                 st.start_message_after_leak();
             }
         }
@@ -1031,9 +1051,11 @@ impl AgenticHooks for VoiceToolHooks<'_> {
         // silent turn: nothing else will be said, so the filler would be the
         // only thing heard.
         // A leaked thought marker alone is not spoken content.
-        let wrote_nothing = strip_leading_thought_marker(&assistant.content_str())
-            .trim()
-            .is_empty();
+        // Nor is a tool call leaked as text.
+        let wrote_nothing =
+            guard_leaked_content(strip_leading_thought_marker(&assistant.content_str()))
+                .trim()
+                .is_empty();
         if !calls.is_empty() && speaking && wrote_nothing {
             let phrase = self.inner.next_filler_phrase();
             if !phrase.is_empty() && !self.scope.is_cancelled() {

@@ -541,9 +541,12 @@ async fn leak_beside_a_speaking_tool_call_does_not_mute_the_reply_after_it() {
             vec![text_delta("The channel is quiet."), finish("stop")],
         ])
         .await;
-        assert!(
-            said.concat().contains("The channel is quiet."),
-            "{leak}: {said:?}"
+        // The message beside the call was only a leak: the filler covers
+        // the wait, then the reply.
+        assert_eq!(
+            said.concat().replace(' ', ""),
+            "hangon...Thechannelisquiet.",
+            "{leak}"
         );
         assert!(!said.concat().contains("reasoning"), "{leak}: {said:?}");
         assert!(
@@ -573,6 +576,23 @@ async fn leak_after_a_leak_beside_a_tool_call_stays_quiet() {
     ])
     .await;
     assert!(said.iter().all(|t| !t.contains("reasoning")), "{said:?}");
+}
+
+/// A leak beside a tool call and then an empty reply is a quiet turn: no
+/// empty reply is recorded.
+#[tokio::test]
+async fn leak_beside_a_tool_call_then_nothing_records_no_reply() {
+    let (said, recorded) = voice_tool_turn_scripted(vec![
+        vec![
+            text_delta("{\"reasoning\": \"Checking first.\"}"),
+            tc_delta("c1", "read_channel", json!({"silent": false})),
+            finish("tool_calls"),
+        ],
+        vec![finish("stop")],
+    ])
+    .await;
+    assert_eq!(said, ["hang on..."]);
+    assert!(recorded.iter().all(String::is_empty), "{recorded:?}");
 }
 
 /// A message that is only the marker beside a speaking tool call says
