@@ -21,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::config::LLMSlotConfig;
+use crate::config::{CharacterConfig, LLMSlotConfig};
 use crate::log_style as ls;
 use crate::model_diagnostics::{IMAGE_MODALITY, ModelCapabilities, lookup};
 use crate::support::time::{iso_utc, parse_iso};
@@ -161,4 +161,24 @@ pub fn resolve_capabilities_from_cache(slots: &mut BTreeMap<String, LLMSlotConfi
             ls::kv("source", "cached OpenRouter catalog"),
         );
     }
+}
+
+/// Resolve `config`'s OpenRouter-backed slots from the cache, leaving
+/// custom-endpoint slots exactly as configured.
+///
+/// The catalog describes OpenRouter's models only. A slot served by another
+/// endpoint keeps its configured `multimodal` even when its model id happens
+/// to match a catalog entry. `quiet` skips the per-decision `[Config]` lines
+/// (a second copy of an already-reported config).
+pub fn resolve_config_from_cache(config: &mut CharacterConfig, path: &Path, quiet: bool) {
+    let mut openrouter = config.openrouter_slots();
+    if openrouter.is_empty() {
+        return;
+    }
+    if quiet {
+        resolve_from_cache_quietly(&mut openrouter, path);
+    } else {
+        resolve_capabilities_from_cache(&mut openrouter, path);
+    }
+    config.llm.extend(openrouter);
 }

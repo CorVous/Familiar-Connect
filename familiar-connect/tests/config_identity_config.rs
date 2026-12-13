@@ -1757,3 +1757,139 @@ fn voice_roster_event_window_rejects_non_number() {
 fn voice_unknown_key_rejected() {
     assert_err(load("[voice]\nbogus = 1\n"), "unknown");
 }
+
+// ---------------------------------------------------------------------------
+// Custom OpenAI-compatible endpoints ([llm].base_url and friends)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn llm_endpoints_default_to_openrouter() {
+    let cfg = load_missing_target();
+    assert!(cfg.llm_base_url.is_none());
+    assert!(cfg.llm_image_base_url.is_none());
+    assert!(cfg.llm_api_key_env.is_none());
+    for slot in cfg.llm.values() {
+        assert!(cfg.slot_endpoint(slot).is_openrouter());
+        assert!(!slot.reminder_before_user);
+    }
+    assert!(cfg.image_endpoint().is_openrouter());
+    assert!(cfg.uses_openrouter());
+    assert_eq!(cfg.openrouter_slots().len(), 3);
+}
+
+#[test]
+fn shared_base_url_covers_every_slot_and_the_image_clients() {
+    // The familiar file is merged over the shipped default, which pins
+    // `provider_order` on prose/background and cannot be unset: a custom
+    // endpoint must still load.
+    let cfg = load_ok(
+        "[llm]\nbase_url = \"http://10.0.0.2:8081/v1/\"\nimage_description_model = \"qwen\"\n",
+    );
+    assert_eq!(cfg.llm_base_url.as_deref(), Some("http://10.0.0.2:8081/v1"));
+    for slot in cfg.llm.values() {
+        assert_eq!(
+            cfg.slot_endpoint(slot).base_url.as_deref(),
+            Some("http://10.0.0.2:8081/v1")
+        );
+    }
+    assert_eq!(
+        cfg.image_endpoint().base_url.as_deref(),
+        Some("http://10.0.0.2:8081/v1")
+    );
+    assert!(!cfg.uses_openrouter());
+    assert!(cfg.openrouter_slots().is_empty());
+    assert!(cfg.llm["prose"].provider_order.is_some());
+}
+
+#[test]
+fn slot_base_url_overrides_only_that_slot() {
+    let cfg = load_ok(
+        "[llm.prose]\nmodel = \"qwen\"\nbase_url = \"http://10.0.0.2:8081/v1\"\n\
+         api_key_env = \"LOCAL_KEY\"\nreminder_placement = \"before_user\"\n",
+    );
+    let prose = cfg.slot_endpoint(&cfg.llm["prose"]);
+    assert_eq!(prose.base_url.as_deref(), Some("http://10.0.0.2:8081/v1"));
+    assert_eq!(prose.api_key_env.as_deref(), Some("LOCAL_KEY"));
+    assert!(cfg.llm["prose"].reminder_before_user);
+    assert!(cfg.slot_endpoint(&cfg.llm["fast"]).is_openrouter());
+    assert!(!cfg.llm["fast"].reminder_before_user);
+    assert!(cfg.uses_openrouter());
+    let openrouter: Vec<String> = cfg.openrouter_slots().into_keys().collect();
+    assert_eq!(openrouter, ["background", "fast"]);
+}
+
+#[test]
+fn image_base_url_wins_over_the_shared_one_for_image_clients() {
+    let cfg = load_ok(
+        "[llm]\nbase_url = \"http://a/v1\"\nimage_base_url = \"https://b/v1\"\n\
+         api_key_env = \"SHARED_KEY\"\n",
+    );
+    let image = cfg.image_endpoint();
+    assert_eq!(image.base_url.as_deref(), Some("https://b/v1"));
+    assert_eq!(image.api_key_env.as_deref(), Some("SHARED_KEY"));
+    assert_eq!(
+        cfg.slot_endpoint(&cfg.llm["fast"]).api_key_env.as_deref(),
+        Some("SHARED_KEY")
+    );
+}
+
+#[test]
+fn image_clients_on_openrouter_still_need_its_key() {
+    // Every slot moved to a local endpoint one by one, with no shared
+    // `base_url`: the image client still resolves to OpenRouter.
+    let cfg = load_ok(
+        "[llm]\nimage_description_model = \"google/gemini\"\n\
+         [llm.fast]\nmodel = \"qwen\"\nbase_url = \"http://a/v1\"\n\
+         [llm.prose]\nmodel = \"qwen\"\nbase_url = \"http://a/v1\"\n\
+         [llm.background]\nmodel = \"qwen\"\nbase_url = \"http://a/v1\"\n",
+    );
+    assert!(cfg.openrouter_slots().is_empty());
+    assert!(cfg.uses_openrouter(), "the image client is on OpenRouter");
+}
+
+#[test]
+fn invalid_endpoint_keys_are_rejected() {
+    assert_err_eq(
+        load("[llm]\nbase_url = \"10.0.0.2:8081/v1\"\n"),
+        "[llm].base_url must be an http:// or https:// URL, got '10.0.0.2:8081/v1'",
+    );
+    assert_err_eq(
+        load("[llm]\nbase_url = \"\"\n"),
+        "[llm].base_url must be an http:// or https:// URL, got ''",
+    );
+    assert_err_eq(
+        load("[llm]\nimage_base_url = \"http://\"\n"),
+        "[llm].image_base_url must be an http:// or https:// URL with a host, got 'http://'",
+    );
+    assert_err_eq(
+        load("[llm]\nbase_url = 3\n"),
+        "[llm].base_url must be a string, got int",
+    );
+    assert_err_eq(
+        load("[llm.fast]\nmodel = \"m\"\nbase_url = \"ftp://x\"\n"),
+        "[llm.fast].base_url must be an http:// or https:// URL, got 'ftp://x'",
+    );
+    assert_err_eq(
+        load("[llm]\napi_key_env = \"\"\n"),
+        "[llm].api_key_env must name an environment variable (letters, digits, '_'), got ''",
+    );
+    assert_err_eq(
+        load("[llm.fast]\nmodel = \"m\"\napi_key_env = \"sk-secret value\"\n"),
+        "[llm.fast].api_key_env must name an environment variable (letters, digits, '_'), got 'sk-secret value'",
+    );
+    assert_err_eq(
+        load("[llm.fast]\nmodel = \"m\"\nreminder_placement = \"first\"\n"),
+        "[llm.fast].reminder_placement 'first' unknown; valid options: before_user, trailing",
+    );
+    assert_err_eq(
+        load("[llm.fast]\nmodel = \"m\"\nreminder_placement = true\n"),
+        "[llm.fast].reminder_placement must be a string, got bool",
+    );
+}
+
+#[test]
+fn silent_description_is_an_optional_prompt_override() {
+    assert_eq!(load_missing_target().silent_description, "");
+    let cfg = load_ok("[prompt]\nsilent_description = \"  Stay quiet.  \"\n");
+    assert_eq!(cfg.silent_description, "Stay quiet.");
+}

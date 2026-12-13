@@ -10,7 +10,11 @@ Common startup errors and what they mean:
   familiars root (see [On-disk layout](on-disk-layout.md)), or set
   `FAMILIARS_ROOT`.
 - **`OPENROUTER_API_KEY environment variable is required`** — missing
-  OpenRouter key.
+  OpenRouter key, and at least one `[llm]` client still uses OpenRouter.
+  A familiar whose slots and image models all resolve to a custom
+  `base_url` boots without it.
+- **`api_key_env names X, which is not set in the environment`** — a
+  `[llm]` `api_key_env` key points at a variable that is missing or empty.
 - **`Opus library not found — voice playback will not work`** — voice
   commands still run, but no audio; install libopus.
 - **`[tts].provider 'gemini' is no longer supported`** — the `gemini`

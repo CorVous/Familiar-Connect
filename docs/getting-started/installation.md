@@ -8,7 +8,7 @@
 - A Discord application + bot token
   ([portal](https://discord.com/developers/applications)) with the
   `message_content`, `messages`, and `voice_states` intents enabled
-- An OpenRouter API key
+- An OpenRouter API key, or your own OpenAI-compatible model server (see [Custom endpoints](../architecture/configuration-model.md#custom-openai-compatible-endpoints))
 - *(optional, voice only)* A Cartesia API key, or an Azure Speech key + region, for speech synthesis
 - *(optional, voice only)* A Deepgram API key for speech transcription
 - *(voice builds only)* CMake — the `discord-voice` feature compiles libopus

@@ -55,6 +55,7 @@ pub fn build_silent_tool() -> Tool {
             Ok(silent_handler(&args, &ctx))
         })),
     )
+    .without_silent_flag()
 }
 
 #[cfg(test)]

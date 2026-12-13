@@ -522,14 +522,21 @@ fn run_inner(token: &str, familiar_root: &Path) -> i32 {
     // corrupt cache → every slot keeps its configured value. The background
     // refresh spawned later in `async_main` only affects the next boot.
     let catalog_cache_path = crate::model_diagnostics::cache::default_cache_path();
-    crate::model_diagnostics::cache::resolve_capabilities_from_cache(
-        &mut config.llm,
+    crate::model_diagnostics::cache::resolve_config_from_cache(
+        &mut config,
         &catalog_cache_path,
+        false,
     );
 
+    // Only clients that talk to OpenRouter need its key; a familiar served
+    // entirely by a custom `base_url` boots without one.
     let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        tracing::error!("OPENROUTER_API_KEY environment variable is required");
+    if api_key.is_empty() && config.uses_openrouter() {
+        tracing::error!(
+            "OPENROUTER_API_KEY environment variable is required (at least one \
+             [llm] client uses OpenRouter; set [llm].base_url to run on a custom \
+             endpoint instead)"
+        );
         return 1;
     }
 
@@ -614,9 +621,10 @@ fn run_inner(token: &str, familiar_root: &Path) -> i32 {
 
     // `load_from_disk` re-parses the same TOML, so its copy needs the same
     // resolution (silently — the lines were already logged above).
-    crate::model_diagnostics::cache::resolve_from_cache_quietly(
-        &mut familiar.config.llm,
+    crate::model_diagnostics::cache::resolve_config_from_cache(
+        &mut familiar.config,
         &catalog_cache_path,
+        true,
     );
 
     // `load_opus` is a no-op in the Rust port: songbird statically links libopus,
@@ -775,13 +783,15 @@ const DEBUG_TOPICS: [&str; 4] = [
 #[cfg(feature = "discord")]
 fn spawn_model_capability_audit(config: &crate::config::CharacterConfig) {
     let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
+    // The catalog is OpenRouter's: nothing to audit for custom-endpoint slots.
+    let slots = config.openrouter_slots();
+    if api_key.is_empty() || slots.is_empty() {
         return;
     }
     tokio::spawn(crate::model_diagnostics::run_capability_audit(
         api_key,
         crate::llm::OPENROUTER_BASE_URL.to_owned(),
-        config.llm.clone(),
+        slots,
         crate::model_diagnostics::cache::default_cache_path(),
     ));
 }
@@ -1154,7 +1164,12 @@ async fn async_main(
         .llm
         .get("prose")
         .is_some_and(|slot| slot.image_tools);
-    let voice_tool_registry = Arc::new(build_voice_registry(&alarm_scheduler, true));
+    let silent_description = familiar.config.silent_description.clone();
+    let voice_tool_registry = Arc::new({
+        let mut registry = build_voice_registry(&alarm_scheduler, true);
+        registry.override_description("silent", &silent_description);
+        registry
+    });
     let text_activity_engine: Option<Arc<dyn StartActivityEngine>> =
         activity_engine.clone().map(|engine| {
             let engine: Arc<dyn StartActivityEngine> = engine;
@@ -1162,15 +1177,19 @@ async fn async_main(
         });
     let image_url_policy =
         crate::tools::image_policy::ImageUrlPolicy::from_tools_config(&familiar.config.tools);
-    let text_tool_registry = Arc::new(build_text_registry(
-        &alarm_scheduler,
-        prose_image_tools,
-        &familiar.config.image_description_constraints,
-        &image_url_policy,
-        true,
-        text_activity_engine,
-        &familiar.config.start_activity_description,
-    ));
+    let text_tool_registry = Arc::new({
+        let mut registry = build_text_registry(
+            &alarm_scheduler,
+            prose_image_tools,
+            &familiar.config.image_description_constraints,
+            &image_url_policy,
+            true,
+            text_activity_engine,
+            &familiar.config.start_activity_description,
+        );
+        registry.override_description("silent", &silent_description);
+        registry
+    });
 
     let description_llm = familiar.llm_clients.get("__image_description__").cloned();
     let caption_llm = familiar.llm_clients.get("__image_caption__").cloned();

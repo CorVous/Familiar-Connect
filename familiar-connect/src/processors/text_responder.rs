@@ -1070,6 +1070,14 @@ impl TextResponder {
                     ls::kv_styled("retry", "empty_completion", ls::W, ls::LY),
                     ls::kv_styled("turn", &scope.turn_id, ls::W, ls::LC),
                 );
+                // The loop appended the empty reply. Re-sent, the request
+                // would end on an empty assistant turn, which providers read
+                // as prefix completion (and reject beside a tools array).
+                if messages.last().is_some_and(|m| {
+                    m.role == "assistant" && m.tool_calls.is_none() && m.content_str().is_empty()
+                }) {
+                    messages.pop();
+                }
                 result = match agentic_loop(
                     llm,
                     &mut messages,
@@ -1320,6 +1328,11 @@ impl AgenticHooks for TextToolHooks<'_> {
             Some(tc) if !tc.is_empty() => tc,
             _ => return,
         };
+        // Each message the model writes is judged afresh: a leak written
+        // beside a call belongs to that message, and must not silence the
+        // reply she writes after the tool result.
+        *self.gate.lock().expect("tool stream gate mutex") = StreamGate::new();
+        self.bail_silent.store(false, Ordering::SeqCst);
         let tcj = serde_json::to_string(tool_calls).unwrap_or_else(|_| "[]".to_owned());
         let mut append = AppendTurn::new(
             &self.responder.familiar_id,

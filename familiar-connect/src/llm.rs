@@ -384,7 +384,7 @@ pub trait LlmClient: Send + Sync {
 mod client {
     use super::{AbandonStatus, Content, LlmClient, LlmDelta, LlmStream, Message, ToolTrace};
     use crate::budget::{estimate_tokens_from_chars, get_token_calibration};
-    use crate::config::{CharacterConfig, LLM_SLOT_NAMES, LLMSlotConfig};
+    use crate::config::{CharacterConfig, LLM_SLOT_NAMES, LLMSlotConfig, LlmEndpoint};
     use crate::diagnostics::collector::get_span_collector;
     use crate::diagnostics::llm_mirror::{
         CallContext, LlmCallRecord, current_call_context, get_llm_call_sink, mirror_call,
@@ -418,6 +418,49 @@ mod client {
     const MODELS_TIMEOUT_S: u64 = 20;
 
     // -- free helpers -------------------------------------------------------
+
+    /// Move the trailing reminder in front of the user turn it follows.
+    ///
+    /// The reminder is the last `system` message that is not the leading one.
+    /// Some chat templates (Qwen's) mishandle a conversation whose last word
+    /// is a `system` message: the prefix cache misses and the model misreads
+    /// who spoke last. Sent as `[…, reminder, user]` the turn still ends on
+    /// the user.
+    ///
+    /// Positional, not tail-only: the tool loop appends assistant and tool
+    /// messages after the reminder, and every round of one turn must send the
+    /// same order. When the message before the reminder is not a user turn
+    /// (two speakers overlapped, or a reply landed in between) it moves in
+    /// front of the nearest earlier user turn instead; with no user turn at
+    /// all the order is left alone.
+    pub(crate) fn place_reminder_before_user(msgs: &mut Vec<Value>) {
+        let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_owned);
+        let Some(reminder_at) = msgs
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rev()
+            .find(|(_, m)| role(m).as_deref() == Some("system"))
+            .map(|(i, _)| i)
+        else {
+            return;
+        };
+        let Some(user_at) = msgs[..reminder_at]
+            .iter()
+            .rposition(|m| role(m).as_deref() == Some("user"))
+        else {
+            return;
+        };
+        if user_at + 1 != reminder_at {
+            tracing::debug!(
+                target: "familiar_connect.llm",
+                "reminder placed before an earlier user turn ({} messages back)",
+                reminder_at - user_at
+            );
+        }
+        let reminder = msgs.remove(reminder_at);
+        msgs.insert(user_at, reminder);
+    }
 
     /// Sum of the plain-string content lengths (Unicode scalars) of `messages`;
     /// list/multimodal content counts 0.
@@ -932,6 +975,8 @@ mod client {
         multimodal: bool,
         no_stream: bool,
         think_prepend: bool,
+        openai_compatible: bool,
+        reminder_before_user: bool,
         http: reqwest::Client,
         semaphore: Arc<Semaphore>,
     }
@@ -961,6 +1006,8 @@ mod client {
         multimodal: bool,
         no_stream: bool,
         think_prepend: bool,
+        openai_compatible: bool,
+        reminder_before_user: bool,
         semaphore: Option<Arc<Semaphore>>,
         http: Option<reqwest::Client>,
     }
@@ -990,9 +1037,30 @@ mod client {
                 multimodal: false,
                 no_stream: false,
                 think_prepend: false,
+                openai_compatible: false,
+                reminder_before_user: false,
                 semaphore: None,
                 http: None,
             }
+        }
+
+        /// Speak the plain OpenAI chat-completions dialect instead of
+        /// OpenRouter's extensions: `stream_options.include_usage` for
+        /// streamed usage, no `provider` block, and `reasoning = "off"` sent
+        /// as `{"effort": "none"}`.
+        ///
+        /// An explicit flag, never inferred from the URL: a mock or proxy URL
+        /// says nothing about the dialect behind it.
+        pub fn openai_compatible(mut self, v: bool) -> Self {
+            self.openai_compatible = v;
+            self
+        }
+
+        /// Send the trailing reminder before the user turn it follows (see
+        /// [`place_reminder_before_user`]).
+        pub fn reminder_before_user(mut self, v: bool) -> Self {
+            self.reminder_before_user = v;
+            self
         }
 
         /// Override the base URL (tests / alternative endpoints).
@@ -1127,6 +1195,8 @@ mod client {
                 multimodal: self.multimodal,
                 no_stream: self.no_stream,
                 think_prepend: self.think_prepend,
+                openai_compatible: self.openai_compatible,
+                reminder_before_user: self.reminder_before_user,
                 http,
                 semaphore,
             }
@@ -1229,23 +1299,46 @@ mod client {
             &self.semaphore
         }
 
-        /// Request headers: `Authorization: Bearer …` + `Content-Type`.
+        /// Request headers: `Authorization: Bearer …` (omitted for a keyless
+        /// local endpoint) + `Content-Type`.
         #[must_use]
         pub fn build_headers(&self) -> BTreeMap<String, String> {
             let mut headers = BTreeMap::new();
-            headers.insert(
-                "Authorization".to_string(),
-                format!("Bearer {}", self.api_key),
-            );
+            if !self.api_key.is_empty() {
+                headers.insert(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", self.api_key),
+                );
+            }
             headers.insert("Content-Type".to_string(), "application/json".to_string());
             headers
         }
 
-        /// Build the OpenRouter request body from `messages` (+ optional
-        /// `tools`), applying every configured knob.
+        /// Attach the bearer key, when there is one. A keyless local endpoint
+        /// gets no `Authorization` header at all rather than an empty bearer.
+        fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+            if self.api_key.is_empty() {
+                request
+            } else {
+                request.header("Authorization", format!("Bearer {}", self.api_key))
+            }
+        }
+
+        /// Whether this client speaks the plain OpenAI dialect (a custom
+        /// endpoint) rather than OpenRouter's.
+        #[must_use]
+        pub const fn is_openai_compatible(&self) -> bool {
+            self.openai_compatible
+        }
+
+        /// Build the request body from `messages` (+ optional `tools`),
+        /// applying every configured knob.
         #[must_use]
         pub fn build_payload(&self, messages: &[Message], tools: Option<&[Value]>) -> Value {
-            let msgs: Vec<Value> = messages.iter().map(Message::to_dict).collect();
+            let mut msgs: Vec<Value> = messages.iter().map(Message::to_dict).collect();
+            if self.reminder_before_user {
+                place_reminder_before_user(&mut msgs);
+            }
             let mut payload = json!({ "model": self.model, "messages": msgs });
             if self.model.starts_with("anthropic/") {
                 if let Some(arr) = payload["messages"].as_array_mut() {
@@ -1269,14 +1362,24 @@ mod client {
             if let Some(t) = self.presence_penalty {
                 payload["presence_penalty"] = json!(t);
             }
-            if let Some(order) = &self.provider_order {
+            // `provider` is OpenRouter routing; a plain OpenAI server may
+            // reject an unknown top-level key.
+            if let Some(order) = &self.provider_order
+                && !self.openai_compatible
+            {
                 payload["provider"] =
                     json!({ "order": order, "allow_fallbacks": self.provider_allow_fallbacks });
             }
             if let Some(n) = self.reasoning_max_tokens {
                 payload["reasoning"] = json!({ "max_tokens": n });
             } else if self.reasoning.as_deref() == Some("off") {
-                payload["reasoning"] = json!({ "exclude": true });
+                // OpenRouter's `exclude` hides reasoning; local servers read it
+                // as "keep thinking", so "off" has to be spelled as no effort.
+                payload["reasoning"] = if self.openai_compatible {
+                    json!({ "effort": "none" })
+                } else {
+                    json!({ "exclude": true })
+                };
             } else if let Some(r) = &self.reasoning {
                 payload["reasoning"] = json!({ "effort": r });
             }
@@ -1329,9 +1432,7 @@ mod client {
                         .acquire()
                         .await
                         .map_err(|e| anyhow!("rate-limit semaphore closed: {e}"))?;
-                    self.http
-                        .post(url)
-                        .header("Authorization", format!("Bearer {}", self.api_key))
+                    self.authorized(self.http.post(url))
                         .json(payload)
                         .send()
                         .await?
@@ -1480,7 +1581,14 @@ mod client {
             let url = format!("{}/chat/completions", self.base_url);
             let mut payload = self.build_payload(&messages, tools.as_deref());
             payload["stream"] = json!(true);
-            payload["usage"] = json!({ "include": true });
+            // Same ask, two spellings: OpenRouter's `usage.include`, and the
+            // OpenAI `stream_options` a local server answers (it accepts the
+            // former and then sends no usage chunk).
+            if self.openai_compatible {
+                payload["stream_options"] = json!({ "include_usage": true });
+            } else {
+                payload["usage"] = json!({ "include": true });
+            }
 
             // Capture the array as it goes on the wire (post cache-breakpoint
             // rewrite), so the mirrored row is what the provider actually saw.
@@ -1505,9 +1613,7 @@ mod client {
                 .await
                 .map_err(|e| anyhow!("rate-limit semaphore closed: {e}"))?;
             let send_result = self
-                .http
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
+                .authorized(self.http.post(&url))
                 .json(&payload)
                 .send()
                 .await;
@@ -1656,7 +1762,7 @@ mod client {
     }
 
     /// One structured `[Config]` INFO line per slot.
-    fn log_slot_config(slot_name: &str, slot: &LLMSlotConfig) {
+    fn log_slot_config(slot_name: &str, slot: &LLMSlotConfig, endpoint: &LlmEndpoint) {
         let temp = slot
             .temperature
             .map_or_else(|| "default".to_string(), |t| t.to_string());
@@ -1666,7 +1772,20 @@ mod client {
             ls::kv("model", &slot.model),
             ls::kv("temperature", &temp),
         ];
-        if let Some(order) = &slot.provider_order {
+        if let Some(url) = &endpoint.base_url {
+            parts.push(ls::kv_styled("base_url", url, ls::W, ls::LM));
+        }
+        if slot.reminder_before_user {
+            parts.push(ls::kv_styled(
+                "reminder_placement",
+                "before_user",
+                ls::W,
+                ls::LM,
+            ));
+        }
+        if let Some(order) = &slot.provider_order
+            && endpoint.is_openrouter()
+        {
             parts.push(ls::kv("provider_order", &order.join(",")));
             if !slot.provider_allow_fallbacks {
                 parts.push(ls::kv_styled("fallbacks", "off", ls::W, ls::LY));
@@ -1712,6 +1831,42 @@ mod client {
         api_key: &str,
         config: &CharacterConfig,
     ) -> Result<BTreeMap<String, OpenRouterClient>> {
+        create_llm_clients_with_env(api_key, config, |name| std::env::var(name).ok())
+    }
+
+    /// The API key one client sends: the env var its endpoint names (which
+    /// must be set), else the OpenRouter key on OpenRouter, else none — a
+    /// local server needs no key.
+    fn resolve_api_key(
+        label: &str,
+        endpoint: &LlmEndpoint,
+        openrouter_key: &str,
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> Result<String> {
+        if let Some(name) = &endpoint.api_key_env {
+            return env(name).filter(|v| !v.is_empty()).ok_or_else(|| {
+                anyhow!("{label}: api_key_env names {name}, which is not set in the environment")
+            });
+        }
+        Ok(if endpoint.is_openrouter() {
+            openrouter_key.to_owned()
+        } else {
+            String::new()
+        })
+    }
+
+    /// [`create_llm_clients`] with the environment injected (tests).
+    ///
+    /// `api_key` is the OpenRouter key, used by every client that resolves to
+    /// OpenRouter and names no `api_key_env`.
+    ///
+    /// # Errors
+    /// A missing slot, or an `api_key_env` naming an unset variable.
+    pub fn create_llm_clients_with_env(
+        api_key: &str,
+        config: &CharacterConfig,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, OpenRouterClient>> {
         let max_concurrent = usize::try_from(config.llm_max_concurrent_requests)
             .unwrap_or(DEFAULT_MAX_CONCURRENT)
             .max(1);
@@ -1722,7 +1877,23 @@ mod client {
                 .llm
                 .get(slot_name)
                 .ok_or_else(|| anyhow!("missing LLM slot config: {slot_name}"))?;
-            let client = OpenRouterClient::builder(api_key, &slot.model)
+            let endpoint = config.slot_endpoint(slot);
+            let key = resolve_api_key(&format!("[llm.{slot_name}]"), &endpoint, api_key, &env)?;
+            if !endpoint.is_openrouter() && slot.provider_order.is_some() {
+                // Inherited from `_default` more often than written: a familiar
+                // file cannot unset a list, so this must not be an error.
+                tracing::warn!(
+                    target: "familiar_connect.llm",
+                    "{} {} {}",
+                    ls::tag("Config", ls::Y),
+                    ls::kv("slot", slot_name),
+                    ls::kv(
+                        "provider_order",
+                        "ignored — OpenRouter routing does not apply to a custom base_url"
+                    ),
+                );
+            }
+            let mut builder = OpenRouterClient::builder(key, &slot.model)
                 .temperature(slot.temperature)
                 .top_p(slot.top_p)
                 .top_k(slot.top_k)
@@ -1735,11 +1906,15 @@ mod client {
                 .image_tools(slot.image_tools)
                 .multimodal(slot.resolve_multimodal(None))
                 .think_prepend(slot.think_prepend)
-                .semaphore(semaphore.clone())
-                .build();
-            log_slot_config(slot_name, slot);
-            clients.insert(slot_name.to_string(), client);
+                .reminder_before_user(slot.reminder_before_user)
+                .semaphore(semaphore.clone());
+            if let Some(url) = &endpoint.base_url {
+                builder = builder.base_url(url).openai_compatible(true);
+            }
+            log_slot_config(slot_name, slot, &endpoint);
+            clients.insert(slot_name.to_string(), builder.build());
         }
+        let image_endpoint = config.image_endpoint();
         for (key, slot_label, model, reasoning) in [
             (
                 "__image_description__",
@@ -1757,19 +1932,29 @@ mod client {
             if model.is_empty() {
                 continue;
             }
-            let client = OpenRouterClient::builder(api_key, model)
+            let api_key = resolve_api_key(
+                &format!("[llm].{slot_label}_model"),
+                &image_endpoint,
+                api_key,
+                &env,
+            )?;
+            let mut builder = OpenRouterClient::builder(api_key, model)
                 .slot(slot_label)
                 .reasoning(reasoning)
-                .semaphore(semaphore.clone())
-                .build();
-            let line = format!(
-                "{} {} {}",
+                .semaphore(semaphore.clone());
+            if let Some(url) = &image_endpoint.base_url {
+                builder = builder.base_url(url).openai_compatible(true);
+            }
+            let mut parts = vec![
                 ls::tag("Config", ls::W),
                 ls::kv("slot", slot_label),
                 ls::kv("model", model),
-            );
-            tracing::info!(target: "familiar_connect.llm", "{line}");
-            clients.insert(key.to_string(), client);
+            ];
+            if let Some(url) = &image_endpoint.base_url {
+                parts.push(ls::kv_styled("base_url", url, ls::W, ls::LM));
+            }
+            tracing::info!(target: "familiar_connect.llm", "{}", parts.join(" "));
+            clients.insert(key.to_string(), builder.build());
         }
         Ok(clients)
     }
@@ -1800,7 +1985,10 @@ mod client {
 
     #[cfg(test)]
     mod tests {
-        use super::{MAX_DELAY_S, OpenRouterClient, backoff_delay, create_llm_clients};
+        use super::{
+            MAX_DELAY_S, OpenRouterClient, backoff_delay, create_llm_clients,
+            create_llm_clients_with_env, place_reminder_before_user,
+        };
         use crate::budget::reset_token_calibration;
         use crate::config::{CharacterConfig, LLMSlotConfig};
         use crate::diagnostics::collector::{get_span_collector, reset_span_collector};
@@ -2588,6 +2776,287 @@ mod client {
             assert_eq!(body["usage"], json!({ "include": true }));
         }
 
+        // --- OpenAI-compatible dialect (custom endpoints) -----------------
+
+        fn local_client(base_url: &str) -> OpenRouterClient {
+            OpenRouterClient::builder("", "qwen")
+                .base_url(base_url)
+                .openai_compatible(true)
+                .build()
+        }
+
+        #[tokio::test]
+        async fn openai_dialect_asks_for_usage_with_stream_options() {
+            let server = MockServer::start().await;
+            mount_sse(&server, sse_content(&[])).await;
+            let c = local_client(&server.uri());
+            let mut s = c.chat_stream(vec![user("x")]).await.unwrap();
+            while s.next().await.is_some() {}
+            let reqs = server.received_requests().await.unwrap();
+            let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+            assert!(body.get("usage").is_none());
+        }
+
+        #[tokio::test]
+        async fn empty_key_sends_no_authorization_header() {
+            let server = MockServer::start().await;
+            mount_sse(&server, sse_content(&["hi"])).await;
+            mount_json(
+                &server,
+                200,
+                json!({ "choices": [{ "message": { "role": "assistant", "content": "ok" } }] }),
+            )
+            .await;
+            let c = local_client(&server.uri());
+            let mut s = c.chat_stream(vec![user("x")]).await.unwrap();
+            while s.next().await.is_some() {}
+            let _ = c.chat(vec![user("x")]).await;
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(reqs.len(), 2);
+            for req in &reqs {
+                assert!(req.headers.get("authorization").is_none());
+            }
+            assert!(!c.build_headers().contains_key("Authorization"));
+        }
+
+        #[tokio::test]
+        async fn a_key_is_still_sent_as_a_bearer() {
+            let server = MockServer::start().await;
+            mount_sse(&server, sse_content(&["hi"])).await;
+            let c = client_for(&server.uri());
+            let mut s = c.chat_stream(vec![user("x")]).await.unwrap();
+            while s.next().await.is_some() {}
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(reqs[0].headers.get("authorization").unwrap(), "Bearer k");
+        }
+
+        #[test]
+        fn openai_dialect_spells_reasoning_off_as_no_effort() {
+            let build = |compatible: bool| {
+                OpenRouterClient::builder("k", "m")
+                    .reasoning(Some("off".into()))
+                    .openai_compatible(compatible)
+                    .build()
+                    .build_payload(&[user("x")], None)
+            };
+            assert_eq!(build(true)["reasoning"], json!({ "effort": "none" }));
+            assert_eq!(build(false)["reasoning"], json!({ "exclude": true }));
+        }
+
+        #[test]
+        fn openai_dialect_never_sends_a_provider_block() {
+            let p = OpenRouterClient::builder("k", "m")
+                .provider_order(Some(vec!["z-ai".into()]))
+                .openai_compatible(true)
+                .build()
+                .build_payload(&[user("x")], None);
+            assert!(p.get("provider").is_none());
+        }
+
+        // --- reminder placement -------------------------------------------
+
+        fn roles(msgs: &[Value]) -> Vec<String> {
+            msgs.iter()
+                .map(|m| {
+                    let role = m["role"].as_str().unwrap();
+                    let tag = m["content"].as_str().unwrap_or_default();
+                    format!("{role}:{tag}")
+                })
+                .collect()
+        }
+
+        fn wire(pairs: &[(&str, &str)]) -> Vec<Value> {
+            pairs
+                .iter()
+                .map(|(role, content)| json!({ "role": role, "content": content }))
+                .collect()
+        }
+
+        #[test]
+        fn reminder_moves_in_front_of_the_user_turn_it_follows() {
+            let mut m = wire(&[
+                ("system", "head"),
+                ("user", "a"),
+                ("assistant", "b"),
+                ("user", "c"),
+                ("system", "rem"),
+            ]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(
+                roles(&m),
+                [
+                    "system:head",
+                    "user:a",
+                    "assistant:b",
+                    "system:rem",
+                    "user:c"
+                ]
+            );
+        }
+
+        /// Round two of a tool turn must send the same order as round one, or
+        /// the model sees two different histories inside one turn.
+        #[test]
+        fn reminder_keeps_its_place_once_tool_messages_follow() {
+            let mut m = wire(&[
+                ("system", "head"),
+                ("user", "c"),
+                ("system", "rem"),
+                ("assistant", "call"),
+                ("tool", "result"),
+            ]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(
+                roles(&m),
+                [
+                    "system:head",
+                    "system:rem",
+                    "user:c",
+                    "assistant:call",
+                    "tool:result"
+                ]
+            );
+        }
+
+        /// Two speakers overlapped in voice: the reply to the first landed
+        /// behind the second speaker's turn.
+        #[test]
+        fn reminder_falls_back_to_the_nearest_earlier_user_turn() {
+            let mut m = wire(&[
+                ("system", "head"),
+                ("user", "a"),
+                ("user", "b"),
+                ("assistant", "reply-to-a"),
+                ("system", "rem"),
+            ]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(
+                roles(&m),
+                [
+                    "system:head",
+                    "user:a",
+                    "system:rem",
+                    "user:b",
+                    "assistant:reply-to-a"
+                ]
+            );
+        }
+
+        /// A channel or day marker is a user message too: only the last user
+        /// message moves behind the reminder.
+        #[test]
+        fn reminder_splits_a_marker_from_the_turn_it_introduces() {
+            let mut m = wire(&[
+                ("system", "head"),
+                ("user", "[marker]"),
+                ("user", "c"),
+                ("system", "rem"),
+            ]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(
+                roles(&m),
+                ["system:head", "user:[marker]", "system:rem", "user:c"]
+            );
+        }
+
+        #[test]
+        fn reminder_placement_leaves_other_shapes_alone() {
+            // No trailing reminder at all (background workers).
+            let mut m = wire(&[("system", "head"), ("user", "a")]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(roles(&m), ["system:head", "user:a"]);
+            // No user turn to sit in front of.
+            let mut m = wire(&[("system", "head"), ("assistant", "a"), ("system", "rem")]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(roles(&m), ["system:head", "assistant:a", "system:rem"]);
+            // No leading system message: index 0 is never the reminder.
+            let mut m = wire(&[("system", "only"), ("assistant", "a")]);
+            place_reminder_before_user(&mut m);
+            assert_eq!(roles(&m), ["system:only", "assistant:a"]);
+            let mut m: Vec<Value> = Vec::new();
+            place_reminder_before_user(&mut m);
+            assert!(m.is_empty());
+        }
+
+        #[test]
+        fn payload_moves_the_reminder_only_when_the_slot_asks() {
+            let msgs = vec![
+                Message::new("system", "head"),
+                user("c"),
+                Message::new("system", "rem"),
+            ];
+            let order = |before_user: bool| {
+                let p = OpenRouterClient::builder("k", "m")
+                    .reminder_before_user(before_user)
+                    .build()
+                    .build_payload(&msgs, None);
+                roles(p["messages"].as_array().unwrap())
+            };
+            assert_eq!(order(true), ["system:head", "system:rem", "user:c"]);
+            assert_eq!(order(false), ["system:head", "user:c", "system:rem"]);
+        }
+
+        // --- a local server's stream shape --------------------------------
+
+        /// Captured shape of a vLLM/Qwen stream: reasoning arrives in its own
+        /// delta field, the tool call arrives whole in one chunk, and usage is
+        /// a final chunk with an empty `choices` array.
+        const LOCAL_SILENT_CALL_SSE: &str = concat!(
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{"reasoning":"Not aimed at me."}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"Stay quiet."}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"silent","arguments":"{\"reasoning\": \"not for me\"}"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":4200,"completion_tokens":31,"total_tokens":4231,"prompt_tokens_details":{"cached_tokens":4100}}}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn local_stream_reasoning_never_reaches_content_and_usage_is_read() {
+            let _guard = singleton_guard();
+            let sink = install_sink();
+            let server = MockServer::start().await;
+            mount_sse(&server, LOCAL_SILENT_CALL_SSE.to_owned()).await;
+            let c = OpenRouterClient::builder("", "qwen-local-stream-shape")
+                .base_url(server.uri())
+                .openai_compatible(true)
+                .build();
+            let mut content = String::new();
+            let mut calls = Vec::new();
+            let mut finish = None;
+            {
+                let mut s = c
+                    .stream_completion(vec![user("x")], Some(vec![json!({"type": "function"})]))
+                    .await
+                    .unwrap();
+                while let Some(item) = s.next().await {
+                    let delta = item.unwrap();
+                    content.push_str(&delta.content);
+                    calls.extend(delta.tool_calls);
+                    finish = delta.finish_reason.or(finish);
+                }
+            }
+            let records = taken(&sink, "qwen-local-stream-shape");
+            reset_llm_call_sink();
+            assert_eq!(content, "", "reasoning must never surface as content");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["function"]["name"], "silent");
+            assert_eq!(finish.as_deref(), Some("tool_calls"));
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].in_tokens, Some(4200));
+            assert_eq!(records[0].out_tokens, Some(31));
+            assert_eq!(records[0].cached, Some(4100));
+        }
+
         #[tokio::test]
         async fn stream_releases_permit_after_headers() {
             let server = MockServer::start().await;
@@ -3116,6 +3585,62 @@ mod client {
                 },
             );
             cfg
+        }
+
+        #[tokio::test]
+        async fn create_clients_custom_endpoint_needs_no_key_and_switches_dialect() {
+            let mut cfg = config_with_slots();
+            cfg.llm_base_url = Some("http://10.0.0.2:8081/v1".into());
+            cfg.image_description_model = "qwen".into();
+            cfg.llm.get_mut("prose").unwrap().provider_order = Some(vec!["z-ai".into()]);
+            cfg.llm.get_mut("prose").unwrap().reminder_before_user = true;
+            let clients = create_llm_clients_with_env("", &cfg, |_| None).unwrap();
+            for client in clients.values() {
+                assert_eq!(client.base_url(), "http://10.0.0.2:8081/v1");
+                assert_eq!(client.api_key(), "");
+                assert!(client.is_openai_compatible());
+            }
+            assert!(clients.contains_key("__image_description__"));
+            let msgs = [
+                Message::new("system", "head"),
+                user("c"),
+                Message::new("system", "rem"),
+            ];
+            let prose = clients["prose"].build_payload(&msgs, None);
+            assert!(prose.get("provider").is_none());
+            assert_eq!(prose["messages"][2]["role"], "user");
+            let fast = clients["fast"].build_payload(&msgs, None);
+            assert_eq!(fast["messages"][2]["role"], "system");
+            assert_eq!(fast["reasoning"], json!({ "effort": "none" }));
+        }
+
+        #[tokio::test]
+        async fn create_clients_mixed_endpoints_key_each_client_by_its_endpoint() {
+            let mut cfg = config_with_slots();
+            cfg.llm.get_mut("prose").unwrap().base_url = Some("http://local/v1".into());
+            cfg.llm.get_mut("background").unwrap().base_url = Some("https://other/v1".into());
+            cfg.llm.get_mut("background").unwrap().api_key_env = Some("OTHER_KEY".into());
+            let env = |name: &str| (name == "OTHER_KEY").then(|| "sk-other".to_owned());
+            let clients = create_llm_clients_with_env("sk-or", &cfg, env).unwrap();
+            assert_eq!(clients["fast"].api_key(), "sk-or");
+            assert!(!clients["fast"].is_openai_compatible());
+            assert!(clients["fast"].base_url().contains("openrouter.ai"));
+            assert_eq!(clients["prose"].api_key(), "");
+            assert!(clients["prose"].is_openai_compatible());
+            assert_eq!(clients["background"].api_key(), "sk-other");
+            assert_eq!(clients["background"].base_url(), "https://other/v1");
+        }
+
+        #[tokio::test]
+        async fn create_clients_refuses_an_api_key_env_that_is_not_set() {
+            let mut cfg = config_with_slots();
+            cfg.llm_api_key_env = Some("MISSING_KEY".into());
+            let err = create_llm_clients_with_env("sk-or", &cfg, |_| None)
+                .err()
+                .expect("an unset api_key_env is a boot error")
+                .to_string();
+            assert!(err.contains("MISSING_KEY"), "{err}");
+            assert!(err.contains("not set"), "{err}");
         }
 
         #[tokio::test]

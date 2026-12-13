@@ -609,6 +609,93 @@ async fn trailing_with_ack(ack: &str) -> String {
     llm.calls()[0].last().unwrap().content_str()
 }
 
+/// The clock lives in the trailing reminder only. In the first system message
+/// it would change every minute and void the provider's prefix cache for the
+/// whole prompt.
+#[tokio::test]
+async fn voice_head_reminder_carries_no_clock() {
+    let llm = Arc::new(ScriptedToolLlm::new(vec![vec![
+        text_delta("Sure."),
+        finish("stop"),
+    ]]));
+    let s = store();
+    let mut reg = ToolRegistry::new();
+    reg.register(Tool::new(
+        "set_alarm",
+        "",
+        json!({}),
+        Arc::new(FnHandler(|_args: Value, _ctx: ToolContext| async move {
+            Ok(ToolOutput::Text(json!({"ok": true}).to_string()))
+        })),
+    ))
+    .unwrap();
+    let r = VoiceResponder::new(
+        make_assembler(Arc::clone(&s)),
+        Arc::clone(&llm) as Arc<dyn familiar_connect::processors::ResponderLlm>,
+        Arc::new(RecordingVoicePlayer {
+            spoken: Arc::new(Mutex::new(Vec::new())),
+        }),
+        s,
+        Arc::new(TurnRouter::new()),
+        "fam",
+    )
+    .with_tools(Arc::new(reg), voice_ctx_factory());
+    r.handle(&activity_start("voice:1", "t-1", None), &bus())
+        .await
+        .unwrap();
+    r.handle(&voice_final("hi", "voice:1", "t-1", None), &bus())
+        .await
+        .unwrap();
+    r.wait_until_idle().await;
+    let sent = &llm.calls()[0];
+    let head = sent.first().unwrap().content_str();
+    let trailing = sent.last().unwrap().content_str();
+    assert!(!head.contains("It is now:"), "{head}");
+    assert!(trailing.contains("It is now:"), "{trailing}");
+}
+
+/// The shapes a local Qwen leaks a `silent` call in: never spoken, never
+/// recorded.
+#[tokio::test]
+async fn local_model_silent_leaks_never_reach_tts_or_history() {
+    for deltas in [
+        vec!["silent", "\n{\n  \"reasoning\": \"not for me\"\n}"],
+        vec!["{\"reas", "oning\": \"must answer\", \"silent\": true}"],
+        vec![
+            "<tool_call>",
+            "\n{\"name\": \"silent\", \"arguments\": {}}\n</tool_call>",
+        ],
+    ] {
+        let label = deltas.concat();
+        let (said, recorded) = voice_tool_turn(deltas).await;
+        assert!(said.is_empty(), "{label}: {said:?}");
+        assert!(recorded.is_empty(), "{label}: {recorded:?}");
+    }
+}
+
+/// A reply that merely opens with a brace is speech.
+#[tokio::test]
+async fn brace_led_reply_is_spoken() {
+    let (said, recorded) = voice_tool_turn(vec!["{", "sigh} Fine, I am here."]).await;
+    assert_eq!(said.concat(), "{sigh} Fine, I am here.");
+    assert_eq!(recorded, ["{sigh} Fine, I am here."]);
+}
+
+/// `silent(silent: false)` is still silence: no filler phrase, nothing said.
+#[tokio::test]
+async fn silent_call_with_the_speak_flag_stays_quiet() {
+    let (said, recorded) = voice_tool_turn_scripted(vec![
+        vec![
+            tc_delta("c1", "silent", json!({"reasoning": "x", "silent": false})),
+            finish("tool_calls"),
+        ],
+        vec![finish("stop")],
+    ])
+    .await;
+    assert!(said.is_empty(), "{said:?}");
+    assert!(recorded.iter().all(String::is_empty), "{recorded:?}");
+}
+
 #[tokio::test]
 async fn overridden_voice_tool_ack_reaches_the_trailing_reminder() {
     let trailing = trailing_with_ack("ACK_MARKER").await;

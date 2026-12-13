@@ -402,9 +402,12 @@ impl VoiceInner {
             && self.tool_context_factory.is_some()
             && self.llm.tool_calling_enabled();
 
-        // Head reminder INCLUDES the timestamp (asymmetric with text).
+        // No timestamp in the head reminder (same as text): it sits in the
+        // first system message, where a clock that ticks every minute would
+        // invalidate the provider's prefix cache for the whole prompt. The
+        // trailing reminder below carries the time.
         let reminder = FinalReminder::new("voice")
-            .display_tz(&self.display_tz)
+            .include_time(false)
             .tools_enabled(tool_mode)
             .render();
         let system = join_system(&prompt.system_prompt, &reminder);

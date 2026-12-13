@@ -38,13 +38,19 @@ pub fn build_voice_registry(scheduler: &AlarmScheduler, with_focus_manager: bool
     registry
         .register(build_cancel_alarm_tool(scheduler))
         .expect("unique tool");
-    registry.register(build_silent_tool()).expect("unique tool");
     if with_focus_manager {
         registry
             .register(build_shift_focus_tool())
             .expect("unique tool");
     }
+    register_silent_last(&mut registry);
     registry
+}
+
+/// `silent` goes last in every registry: some models reach for whichever tool
+/// closes the list when unsure, and "say nothing" is the safe one to reach for.
+fn register_silent_last(registry: &mut ToolRegistry) {
+    registry.register(build_silent_tool()).expect("unique tool");
 }
 
 /// Text-tier registry.
@@ -72,7 +78,6 @@ pub fn build_text_registry(
     registry
         .register(build_cancel_alarm_tool(scheduler))
         .expect("unique tool");
-    registry.register(build_silent_tool()).expect("unique tool");
     if image_tools {
         #[cfg(feature = "images")]
         registry
@@ -108,6 +113,7 @@ pub fn build_text_registry(
             ))
             .expect("unique tool");
     }
+    register_silent_last(&mut registry);
     registry
 }
 
@@ -294,8 +300,51 @@ mod tests {
         );
     }
 
-    /// Every shipped tool carries the shared `silent` flag — the whole
-    /// registry, so a new tool cannot ship without it.
+    /// `silent` closes both tool lists, whatever else is registered.
+    #[test]
+    fn silent_is_registered_last() {
+        let last = |reg: &ToolRegistry| reg.tools().last().map(|t| t.name.clone());
+        for with_fm in [false, true] {
+            assert_eq!(
+                last(&build_voice_registry(&scheduler(), with_fm)).as_deref(),
+                Some("silent")
+            );
+        }
+        let full = build_text_registry(
+            &scheduler(),
+            true,
+            "be brief",
+            &policy(),
+            true,
+            Some(Arc::new(FakeEngine)),
+            "go outside",
+        );
+        assert_eq!(last(&full).as_deref(), Some("silent"));
+        let bare = build_text_registry(&scheduler(), false, "", &policy(), false, None, "");
+        assert_eq!(last(&bare).as_deref(), Some("silent"));
+    }
+
+    #[test]
+    fn silent_description_override_replaces_only_a_non_empty_wording() {
+        let mut reg = build_voice_registry(&scheduler(), true);
+        let built_in = reg.get("silent").unwrap().description.clone();
+        reg.override_description("silent", "");
+        assert_eq!(reg.get("silent").unwrap().description, built_in);
+        reg.override_description("no_such_tool", "x");
+        reg.override_description("silent", "Stay completely silent this turn.");
+        assert_eq!(
+            reg.get("silent").unwrap().description,
+            "Stay completely silent this turn."
+        );
+        assert!(
+            reg.as_openai_tools()
+                .iter()
+                .any(|t| t["function"]["description"] == "Stay completely silent this turn.")
+        );
+    }
+
+    /// Every shipped tool but `silent` carries the shared `silent` flag — the
+    /// whole registry, so a new tool cannot ship without it.
     #[test]
     fn every_tool_carries_the_silent_flag() {
         let registries = [
@@ -312,6 +361,12 @@ mod tests {
         ];
         for reg in &registries {
             for tool in reg.tools() {
+                // `silent` itself is the exception: the flag says nothing
+                // about it, and offering it invites `silent(silent: false)`.
+                if tool.name == "silent" {
+                    assert!(tool.parameters["properties"].get("silent").is_none());
+                    continue;
+                }
                 let flag = &tool.parameters["properties"]["silent"];
                 assert_eq!(flag["type"], "boolean", "{}", tool.name);
                 // Silent by default — except a look-first tool, whose result

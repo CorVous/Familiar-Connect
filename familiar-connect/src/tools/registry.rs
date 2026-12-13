@@ -532,6 +532,23 @@ impl Tool {
         self
     }
 
+    /// Builder: drop the shared [`SILENT_ARG`] flag from this tool's schema.
+    ///
+    /// For `silent` itself, the one tool the flag says nothing about: offered
+    /// there it only invites `silent(silent: false)`, a call that asks to stay
+    /// quiet and to speak at once.
+    #[must_use]
+    pub fn without_silent_flag(mut self) -> Self {
+        if let Some(props) = self
+            .parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.remove(SILENT_ARG);
+        }
+        self
+    }
+
     /// Builder: override the timeout (seconds).
     #[must_use]
     pub const fn with_timeout_s(mut self, timeout_s: f64) -> Self {
@@ -577,6 +594,18 @@ impl ToolRegistry {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Tool> {
         self.tools.iter().find(|t| t.name == name)
+    }
+
+    /// Replace the model-facing description of the tool named `name`
+    /// (config-sourced wording, e.g. `[prompt].silent_description`). An empty
+    /// `description` or an unknown name changes nothing.
+    pub fn override_description(&mut self, name: &str, description: &str) {
+        if description.is_empty() {
+            return;
+        }
+        if let Some(tool) = self.tools.iter_mut().find(|t| t.name == name) {
+            description.clone_into(&mut tool.description);
+        }
     }
 
     /// Iterate the tools in insertion order.
