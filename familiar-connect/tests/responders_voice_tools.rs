@@ -578,8 +578,8 @@ async fn leak_after_a_leak_beside_a_tool_call_stays_quiet() {
     assert!(said.iter().all(|t| !t.contains("reasoning")), "{said:?}");
 }
 
-/// A leak beside a tool call and then an empty reply is a quiet turn: no
-/// empty reply is recorded.
+/// A leak beside a tool call and then an empty reply: only the filler is
+/// heard and no reply is recorded.
 #[tokio::test]
 async fn leak_beside_a_tool_call_then_nothing_records_no_reply() {
     let (said, recorded) = voice_tool_turn_scripted(vec![
