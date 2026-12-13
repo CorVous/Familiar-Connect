@@ -777,8 +777,10 @@ fn custom_endpoint_slots_are_not_resolved_or_audited_against_the_catalog() {
     assert!(audited.mismatches.iter().any(|m| m.slot == "fast"));
 
     // A shared `[llm].base_url` moves every slot out of the catalog's reach.
-    let mut all_local = CharacterConfig::default();
-    all_local.llm_base_url = Some("http://10.0.0.2:8081/v1".to_owned());
+    let mut all_local = CharacterConfig {
+        llm_base_url: Some("http://10.0.0.2:8081/v1".to_owned()),
+        ..Default::default()
+    };
     all_local.llm.insert("fast".to_owned(), slot("vendor/vl"));
     resolve_config_from_cache(&mut all_local, &cache, true);
     assert_eq!(all_local.llm["fast"].multimodal, None);

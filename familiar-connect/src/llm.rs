@@ -433,7 +433,7 @@ mod client {
     /// (two speakers overlapped, or a reply landed in between) it moves in
     /// front of the nearest earlier user turn instead; with no user turn at
     /// all the order is left alone.
-    pub(crate) fn place_reminder_before_user(msgs: &mut Vec<Value>) {
+    pub fn place_reminder_before_user(msgs: &mut Vec<Value>) {
         let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_owned);
         let Some(reminder_at) = msgs
             .iter()

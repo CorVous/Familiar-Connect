@@ -390,6 +390,10 @@ greetings         = []
 # leading dash. Rendered only when the text slot has tools; blank leaves the
 # digest a plain statement of fact.
 #
+# silent_description: replaces the `silent` tool's description. Blank keeps
+# the built-in wording; how firmly a model needs telling when to stay quiet
+# is model-specific.
+#
 # start_activity_description: the when-to-go policy carried by the
 # `start_activity` tool description. Roleplay guidance, not API contract — the
 # activity enum and its availability hints stay code-built from the catalog.
@@ -561,6 +565,16 @@ person's key.
 #   GLM 5.2 reasons by default — set "off" to suppress; Haiku 4.5
 #   never reasons regardless. OpenRouter maps to its `reasoning`
 #   parameter (effort levels, or `exclude=true` for "off").
+#
+# base_url / api_key_env: send this slot to your own OpenAI-compatible
+#   server instead of OpenRouter (also settable once under [llm] for every
+#   slot and both image models; [llm].image_base_url covers the image
+#   models alone). api_key_env names the environment variable holding the
+#   key; a local server usually needs none. On a custom endpoint
+#   provider_order is ignored and multimodal is never auto-detected.
+# reminder_placement: "trailing" (default) | "before_user". Where the
+#   final reminder goes on the wire; "before_user" suits chat templates
+#   (Qwen's) that mishandle a conversation ending on a system message.
 #
 # tool_calling: bool — enables the tool registry + agentic loop.
 #   Defaults true and `false` is refused at load: a tool call that acts is
