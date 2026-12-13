@@ -1110,8 +1110,16 @@ mod local_model_leak_tests {
     }
 
     #[test]
-    fn gate_tool_call_block_suppresses_until_named() {
+    fn gate_tool_call_block_is_never_spoken() {
+        // The gate latches on the first delta that settles the shape: a block
+        // whose name arrives later stays Suppress, one that names `silent` in
+        // the same delta is Silent. Either way nothing is spoken; the
+        // return-time strip settles what the turn records.
         assert_eq!(gate_run(&["<tool", "_call>"]), StreamDecision::Suppress);
+        assert_eq!(
+            gate_run(&["<tool_call>", "{\"name\": \"silent\"}"]),
+            StreamDecision::Suppress
+        );
         assert_eq!(
             gate_run(&["<tool_call>{\"name\": \"silent\"}"]),
             StreamDecision::Silent

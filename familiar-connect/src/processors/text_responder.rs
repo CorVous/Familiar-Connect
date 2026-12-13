@@ -1070,14 +1070,7 @@ impl TextResponder {
                     ls::kv_styled("retry", "empty_completion", ls::W, ls::LY),
                     ls::kv_styled("turn", &scope.turn_id, ls::W, ls::LC),
                 );
-                // The loop appended the empty reply. Re-sent, the request
-                // would end on an empty assistant turn, which providers read
-                // as prefix completion (and reject beside a tools array).
-                if messages.last().is_some_and(|m| {
-                    m.role == "assistant" && m.tool_calls.is_none() && m.content_str().is_empty()
-                }) {
-                    messages.pop();
-                }
+                prepare_empty_completion_retry(&mut messages, &hooks);
                 result = match agentic_loop(
                     llm,
                     &mut messages,
@@ -1203,6 +1196,24 @@ fn author_display(author: &Author) -> &str {
 // ---------------------------------------------------------------------------
 // Agentic-loop hooks for the tool path
 // ---------------------------------------------------------------------------
+
+/// Ready the conversation for the one empty-completion retry.
+///
+/// The loop appended the reply that came to nothing: truly empty, or a tool
+/// call leaked as text that stripped to empty. Re-sent, the request would end
+/// on an assistant turn, which providers read as prefix completion (and
+/// reject beside a tools array) — and a leaked call would be shown back to
+/// the model as its own example. The retried reply is a new message, so it
+/// also gets its own leak check, not the verdict latched on the one dropped.
+fn prepare_empty_completion_retry(messages: &mut Vec<Message>, hooks: &TextToolHooks<'_>) {
+    if messages
+        .last()
+        .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_none())
+    {
+        messages.pop();
+    }
+    *hooks.gate.lock().expect("tool stream gate mutex") = StreamGate::new();
+}
 
 struct TextToolHooks<'a> {
     responder: &'a TextResponder,

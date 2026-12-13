@@ -39,9 +39,7 @@ use serde_json::{Value, json};
 
 use crate::llm::{Content, LlmClient, LlmDelta, Message};
 use crate::log_style as ls;
-use crate::silence::{
-    LeadingLeak, classify_leading_leak, leads_with_tool_call_block, strip_leading_thought_marker,
-};
+use crate::silence::{LeadingLeak, classify_leading_leak, strip_leading_thought_marker};
 use crate::tools::registry::{
     Tool, ToolContext, ToolOutput, ToolRegistry, asks_for_silence, opts_into_speech,
 };
@@ -171,16 +169,10 @@ pub(crate) fn guard_leaked_content(content: &str) -> String {
     strip_leaked_tool_calls(&stripped).0
 }
 
-/// The text a tool-call turn records: the guarded text, and nothing at all
-/// when what is left leads with a leaked `<tool_call …>` block (the form the
-/// streaming gate suppresses whole and the return-time strip leaves alone).
+/// The text a tool-call turn records: the guarded text, with every leaked
+/// call form (a `<tool_call …>` block included, closed or cut off) stripped.
 fn recorded_text(content: &str) -> String {
-    let cleaned = guard_leaked_content(content);
-    if leads_with_tool_call_block(&cleaned) {
-        String::new()
-    } else {
-        cleaned
-    }
+    guard_leaked_content(content)
 }
 
 /// The iteration's tool calls as a JSON array, for the call mirror.
@@ -524,9 +516,6 @@ pub async fn agentic_loop(
         // turn's final text), and a hook delivered and recorded it.
         let mut said_earlier = false;
         let mut delivered = false;
-        // This message's text is a leaked `<tool_call …>` block beside a look:
-        // the call written out twice, never something to say.
-        let mut leaked_beside_look = false;
         if !tool_calls.is_empty() {
             let silencing = calls_default_to_silence(&tool_calls, registry);
             silenced_by_call |= silencing;
@@ -537,8 +526,7 @@ pub async fn agentic_loop(
             // message has not moved the turn yet.
             if !silencing && (!silenced_by_call || speak_opt_in) {
                 let (said, silent_leak) = strip_leaked_tool_calls(&strip_think_artifacts(&content));
-                leaked_beside_look = leads_with_tool_call_block(&said);
-                if !silent_leak && !leaked_beside_look && !said.trim().is_empty() {
+                if !silent_leak && !said.trim().is_empty() {
                     let said = EarlierText {
                         text: said,
                         shifted_to: ctx.shifted_to(),
@@ -625,13 +613,9 @@ pub async fn agentic_loop(
         }
 
         // Text already said ahead of a look is not the final text as well: a
-        // turn cut off at the iteration cap must not say it twice. Nor does a
-        // leaked block beside a look become the reply there.
-        last_content = if said_earlier || leaked_beside_look {
-            String::new()
-        } else {
-            content
-        };
+        // turn cut off at the iteration cap must not say it twice. (A leaked
+        // block beside a look is stripped from it at return.)
+        last_content = if said_earlier { String::new() } else { content };
         if tool_calls.is_empty() {
             break;
         }

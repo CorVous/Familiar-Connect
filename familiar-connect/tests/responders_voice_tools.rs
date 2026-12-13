@@ -304,6 +304,8 @@ async fn voice_tool_turn_scripted(scripts: Vec<Vec<LlmDelta>>) -> (Vec<String>, 
     let mut reg = ToolRegistry::new();
     reg.register(Tool::new("read_channel", "", json!({}), Arc::new(handler)))
         .unwrap();
+    reg.register(familiar_connect::tools::silent::build_silent_tool())
+        .unwrap();
     let llm = Arc::new(ScriptedToolLlm::new(scripts));
     let player = Arc::new(RecordingVoicePlayer {
         spoken: Arc::clone(&spoken),
@@ -520,6 +522,57 @@ async fn short_reply_after_a_tool_call_is_spoken() {
         recorded.iter().any(|t| t == "Let me look. Call"),
         "{recorded:?}"
     );
+}
+
+/// A `silent` call leaked as text beside a real, speaking tool call is
+/// dropped on its own: the reply written after the tool is still spoken.
+#[tokio::test]
+async fn leak_beside_a_speaking_tool_call_does_not_mute_the_reply_after_it() {
+    for leak in [
+        "{\"reasoning\": \"Checking first.\"}",
+        "silent\n{\"reasoning\": \"Checking first.\"}",
+    ] {
+        let (said, recorded) = voice_tool_turn_scripted(vec![
+            vec![
+                text_delta(leak),
+                tc_delta("c1", "read_channel", json!({"silent": false})),
+                finish("tool_calls"),
+            ],
+            vec![text_delta("The channel is quiet."), finish("stop")],
+        ])
+        .await;
+        assert!(
+            said.concat().contains("The channel is quiet."),
+            "{leak}: {said:?}"
+        );
+        assert!(!said.concat().contains("reasoning"), "{leak}: {said:?}");
+        assert!(
+            recorded.iter().all(|t| !t.contains("reasoning")),
+            "{leak}: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|t| t == "The channel is quiet."),
+            "{leak}: {recorded:?}"
+        );
+    }
+}
+
+/// A second leak, in the message after the tool, still ends the turn quiet.
+#[tokio::test]
+async fn leak_after_a_leak_beside_a_tool_call_stays_quiet() {
+    let (said, _recorded) = voice_tool_turn_scripted(vec![
+        vec![
+            text_delta("{\"reasoning\": \"Checking first.\"}"),
+            tc_delta("c1", "read_channel", json!({"silent": false})),
+            finish("tool_calls"),
+        ],
+        vec![
+            text_delta("silent\n{\"reasoning\": \"nothing to add\"}"),
+            finish("stop"),
+        ],
+    ])
+    .await;
+    assert!(said.iter().all(|t| !t.contains("reasoning")), "{said:?}");
 }
 
 /// A message that is only the marker beside a speaking tool call says

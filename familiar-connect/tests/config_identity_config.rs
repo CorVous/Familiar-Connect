@@ -1826,11 +1826,50 @@ fn image_base_url_wins_over_the_shared_one_for_image_clients() {
     );
     let image = cfg.image_endpoint();
     assert_eq!(image.base_url.as_deref(), Some("https://b/v1"));
-    assert_eq!(image.api_key_env.as_deref(), Some("SHARED_KEY"));
+    // The shared key belongs to the shared host, not the image host.
+    assert_eq!(image.api_key_env, None);
     assert_eq!(
         cfg.slot_endpoint(&cfg.llm["fast"]).api_key_env.as_deref(),
         Some("SHARED_KEY")
     );
+}
+
+#[test]
+fn shared_key_is_never_sent_to_a_host_of_a_clients_own() {
+    let cfg = load_ok(
+        "[llm]\nbase_url = \"https://provider/v1\"\napi_key_env = \"PROVIDER_KEY\"\n\
+         image_base_url = \"http://img/v1\"\nimage_api_key_env = \"IMG_KEY\"\n\
+         [llm.fast]\nmodel = \"qwen\"\nbase_url = \"http://lan-box/v1\"\n\
+         [llm.prose]\nmodel = \"qwen\"\nbase_url = \"http://lan-box/v1\"\n\
+         api_key_env = \"LAN_KEY\"\n",
+    );
+    assert_eq!(cfg.slot_endpoint(&cfg.llm["fast"]).api_key_env, None);
+    assert_eq!(
+        cfg.slot_endpoint(&cfg.llm["prose"]).api_key_env.as_deref(),
+        Some("LAN_KEY")
+    );
+    assert_eq!(
+        cfg.slot_endpoint(&cfg.llm["background"])
+            .api_key_env
+            .as_deref(),
+        Some("PROVIDER_KEY")
+    );
+    assert_eq!(cfg.image_endpoint().api_key_env.as_deref(), Some("IMG_KEY"));
+}
+
+#[test]
+fn openrouter_key_is_needed_only_by_clients_that_would_send_it() {
+    // Every client on OpenRouter under a key of its own name.
+    let own = load_ok("[llm]\napi_key_env = \"MY_OR_KEY\"\n");
+    assert!(own.uses_openrouter());
+    assert!(!own.needs_openrouter_api_key());
+    // Defaults: OpenRouter with its usual key.
+    assert!(load_ok("").needs_openrouter_api_key());
+    // A slot moved to its own host leaves the rest needing the key.
+    let mixed = load_ok("[llm.fast]\nmodel = \"qwen\"\nbase_url = \"http://a/v1\"\n");
+    assert!(mixed.needs_openrouter_api_key());
+    // Everything on a custom host: no OpenRouter key at all.
+    assert!(!load_ok("[llm]\nbase_url = \"http://a/v1\"\n").needs_openrouter_api_key());
 }
 
 #[test]
@@ -1860,6 +1899,10 @@ fn invalid_endpoint_keys_are_rejected() {
     assert_err_eq(
         load("[llm]\nimage_base_url = \"http://\"\n"),
         "[llm].image_base_url must be an http:// or https:// URL with a host, got 'http://'",
+    );
+    assert_err_eq(
+        load("[llm]\nbase_url = \"http:///v1\"\n"),
+        "[llm].base_url must be an http:// or https:// URL with a host, got 'http:///v1'",
     );
     assert_err_eq(
         load("[llm]\nbase_url = 3\n"),

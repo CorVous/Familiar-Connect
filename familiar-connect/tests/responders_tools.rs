@@ -580,3 +580,32 @@ async fn empty_completion_retry_does_not_resend_the_empty_reply() {
     assert_ne!(calls[1].last().unwrap().role, "assistant");
     assert_eq!(send.calls()[0].1, "Better.");
 }
+
+/// A reply that is only a tool call leaked as text strips to nothing and is
+/// retried like an empty one: the leak is not re-sent as her own turn, and
+/// the retried reply gets a fresh leak check.
+#[tokio::test]
+async fn empty_completion_retry_does_not_resend_a_leaked_call() {
+    for leak in [
+        "<tool_call>\n{\"name\": \"read_channel\", \"arguments\": {}}\n</tool_call>",
+        "read_channel(channel_id=\"1\")",
+    ] {
+        let s = store();
+        let reg = Arc::new(ToolRegistry::new());
+        let llm = Arc::new(ScriptedToolLlm::new(vec![
+            vec![text_delta(leak), finish("stop")],
+            vec![text_delta("Better."), finish("stop")],
+        ]));
+        let send = Arc::new(CapturingSend::new());
+        let r = responder_with_tools(Arc::clone(&s), Arc::clone(&llm), send.clone(), reg);
+        r.handle(&discord_text_event(text_payload(42, "hi"), "e-1"), &bus())
+            .await
+            .unwrap();
+        let calls = llm.calls();
+        assert_eq!(calls.len(), 2, "{leak}");
+        assert_eq!(calls[0].len(), calls[1].len(), "{leak}: same conversation");
+        assert_ne!(calls[1].last().unwrap().role, "assistant", "{leak}");
+        assert_eq!(send.calls().len(), 1, "{leak}");
+        assert_eq!(send.calls()[0].1, "Better.", "{leak}");
+    }
+}

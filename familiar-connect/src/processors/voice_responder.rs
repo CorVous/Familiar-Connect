@@ -834,6 +834,17 @@ impl VoiceToolState {
         self.gate_open = false;
         self.msg_start = self.accumulated.len();
     }
+
+    /// A message judged a leak is complete and a tool is about to run: the
+    /// next message gets a fresh gate. Unlike [`Self::start_next_message`]
+    /// nothing was spoken, so `spoke` is left alone — a leak in the next
+    /// message still ends the turn silent.
+    fn start_message_after_leak(&mut self) {
+        self.drop_leaked_text();
+        self.gate = StreamGate::new();
+        self.gate_open = false;
+        self.msg_start = self.accumulated.len();
+    }
 }
 
 fn log_preempted(turn_id: &str) {
@@ -1008,6 +1019,11 @@ impl AgenticHooks for VoiceToolHooks<'_> {
                     self.inner.speak(&sentence, self.scope).await;
                 }
                 st.start_next_message();
+            } else if st.leaked() {
+                // A tool call leaked as text beside a real one: the leak was
+                // dropped as it streamed, and the reply written after the
+                // tool is a new message with its own check.
+                st.start_message_after_leak();
             }
         }
         // Filler backstop: an imminent tool call with no spoken content →

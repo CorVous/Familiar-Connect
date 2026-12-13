@@ -306,6 +306,7 @@ chat-completions API (vLLM, llama.cpp, a gateway):
 base_url       = "http://10.0.0.2:8081/v1"   # default for every slot + image client
 image_base_url = "https://other/v1"          # optional: image clients only
 api_key_env    = "LOCAL_LLM_KEY"             # optional: env var NAME, never the key
+image_api_key_env = "OTHER_KEY"            # optional: key for the image clients
 
 [llm.prose]
 model              = "qwen"
@@ -317,7 +318,8 @@ reminder_placement = "before_user"
 |---|---|---|
 | `base_url` | `[llm]`, `[llm.<slot>]` | `http://` or `https://` URL ending in the API root (usually `/v1`). Slot value wins over the shared one; neither set means OpenRouter. |
 | `image_base_url` | `[llm]` | Endpoint for `image_description_model` and `image_caption_model`, ahead of `[llm].base_url`. |
-| `api_key_env` | `[llm]`, `[llm.<slot>]` | Name of the environment variable holding the key. A named variable that is unset is a startup error. Unset: `OPENROUTER_API_KEY` on OpenRouter, no `Authorization` header on a custom endpoint. |
+| `api_key_env` | `[llm]`, `[llm.<slot>]` | Name of the environment variable holding the key. The `[llm]` one belongs to the `[llm]` host: a slot with its own `base_url`, and the image clients under `image_base_url`, do not inherit it and name their own. A named variable that is unset is a startup error. Unset: `OPENROUTER_API_KEY` on OpenRouter, no `Authorization` header on a custom endpoint. |
+| `image_api_key_env` | `[llm]` | Name of the environment variable holding the key for the image clients, ahead of `[llm].api_key_env`. |
 | `reminder_placement` | `[llm.<slot>]` | `"trailing"` (default) sends the final reminder as the last message. `"before_user"` sends it directly before the user turn it follows, for chat templates (Qwen's) that mishandle a conversation ending on a `system` message. |
 
 What changes on a custom endpoint:

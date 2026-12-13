@@ -41,7 +41,7 @@ pub struct ConfigError(pub String);
 /// Canonical LLM call-site slot names.
 pub const LLM_SLOT_NAMES: [&str; 3] = ["fast", "prose", "background"];
 /// `[llm]` keys that are shared settings, not slot tables.
-const LLM_SHARED_KEYS: [&str; 7] = [
+const LLM_SHARED_KEYS: [&str; 8] = [
     "image_description_model",
     "image_caption_model",
     "image_description_reasoning",
@@ -49,6 +49,7 @@ const LLM_SHARED_KEYS: [&str; 7] = [
     "base_url",
     "api_key_env",
     "image_base_url",
+    "image_api_key_env",
 ];
 /// `[llm.<slot>].reminder_placement` values: where the trailing reminder
 /// (the last non-leading `system` message) goes on the wire.
@@ -805,6 +806,9 @@ pub struct CharacterConfig {
     /// `[llm].image_base_url`: endpoint for the two image clients, ahead of
     /// `[llm].base_url`.
     pub llm_image_base_url: Option<String>,
+    /// `[llm].image_api_key_env`: environment variable holding the key for
+    /// the image clients, ahead of `[llm].api_key_env`.
+    pub llm_image_api_key_env: Option<String>,
     /// Process-wide cap on concurrent LLM requests.
     pub llm_max_concurrent_requests: i64,
     /// Attentional unread-nudge controls.
@@ -838,10 +842,14 @@ impl CharacterConfig {
     pub fn slot_endpoint(&self, slot: &LLMSlotConfig) -> LlmEndpoint {
         LlmEndpoint {
             base_url: slot.base_url.clone().or_else(|| self.llm_base_url.clone()),
-            api_key_env: slot
-                .api_key_env
-                .clone()
-                .or_else(|| self.llm_api_key_env.clone()),
+            // The shared key belongs to the shared host: a slot that names
+            // its own `base_url` never inherits it.
+            api_key_env: slot.api_key_env.clone().or_else(|| {
+                slot.base_url
+                    .is_none()
+                    .then(|| self.llm_api_key_env.clone())
+                    .flatten()
+            }),
         }
     }
 
@@ -854,7 +862,13 @@ impl CharacterConfig {
                 .llm_image_base_url
                 .clone()
                 .or_else(|| self.llm_base_url.clone()),
-            api_key_env: self.llm_api_key_env.clone(),
+            // As for slots: the shared key goes only to the shared host.
+            api_key_env: self.llm_image_api_key_env.clone().or_else(|| {
+                self.llm_image_base_url
+                    .is_none()
+                    .then(|| self.llm_api_key_env.clone())
+                    .flatten()
+            }),
         }
     }
 
@@ -875,6 +889,15 @@ impl CharacterConfig {
     #[must_use]
     pub fn uses_openrouter(&self) -> bool {
         self.llm_endpoints().iter().any(LlmEndpoint::is_openrouter)
+    }
+
+    /// Whether any client would send `OPENROUTER_API_KEY`: it talks to
+    /// OpenRouter and names no `api_key_env` of its own.
+    #[must_use]
+    pub fn needs_openrouter_api_key(&self) -> bool {
+        self.llm_endpoints()
+            .iter()
+            .any(|e| e.is_openrouter() && e.api_key_env.is_none())
     }
 
     /// Every endpoint a run will build a client for: the three slots plus the
@@ -935,6 +958,7 @@ impl Default for CharacterConfig {
             llm_base_url: None,
             llm_api_key_env: None,
             llm_image_base_url: None,
+            llm_image_api_key_env: None,
             llm_max_concurrent_requests: 4,
             focus: FocusConfig::default(),
             tools: ToolsConfig::default(),
@@ -1177,6 +1201,8 @@ fn parse_character_config(
     let llm_base_url = parse_base_url("[llm].base_url", llm_raw.get("base_url"))?;
     let llm_image_base_url = parse_base_url("[llm].image_base_url", llm_raw.get("image_base_url"))?;
     let llm_api_key_env = parse_env_name("[llm].api_key_env", llm_raw.get("api_key_env"))?;
+    let llm_image_api_key_env =
+        parse_env_name("[llm].image_api_key_env", llm_raw.get("image_api_key_env"))?;
     let mut llm_slots_raw = Table::new();
     for (k, v) in llm_raw {
         if !LLM_SHARED_KEYS.contains(&k.as_str()) {
@@ -1297,6 +1323,7 @@ fn parse_character_config(
         llm_base_url,
         llm_api_key_env,
         llm_image_base_url,
+        llm_image_api_key_env,
         llm_max_concurrent_requests,
         focus,
         tools,
@@ -1910,7 +1937,8 @@ fn parse_base_url(label: &str, value: Option<&Value>) -> Result<Option<String>, 
             "{label} must be an http:// or https:// URL, got '{s}'"
         )));
     };
-    if rest.trim_matches('/').is_empty() || rest.contains(char::is_whitespace) {
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.is_empty() || rest.contains(char::is_whitespace) {
         return Err(ConfigError(format!(
             "{label} must be an http:// or https:// URL with a host, got '{s}'"
         )));

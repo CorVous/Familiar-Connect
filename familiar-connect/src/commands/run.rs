@@ -531,11 +531,11 @@ fn run_inner(token: &str, familiar_root: &Path) -> i32 {
     // Only clients that talk to OpenRouter need its key; a familiar served
     // entirely by a custom `base_url` boots without one.
     let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if api_key.is_empty() && config.uses_openrouter() {
+    if api_key.is_empty() && config.needs_openrouter_api_key() {
         tracing::error!(
             "OPENROUTER_API_KEY environment variable is required (at least one \
-             [llm] client uses OpenRouter; set [llm].base_url to run on a custom \
-             endpoint instead)"
+             [llm] client uses OpenRouter with no api_key_env of its own; set \
+             [llm].base_url to run on a custom endpoint instead)"
         );
         return 1;
     }
@@ -547,7 +547,7 @@ fn run_inner(token: &str, familiar_root: &Path) -> i32 {
                 .map(|(slot, client)| (slot, Arc::new(client) as Arc<dyn LlmClient>))
                 .collect(),
             Err(err) => {
-                tracing::error!("Character config is missing an LLM slot: {err}");
+                tracing::error!("Could not set up the LLM clients: {err}");
                 return 1;
             }
         };
@@ -782,9 +782,19 @@ const DEBUG_TOPICS: [&str; 4] = [
 /// — `run_inner` has already refused that case.
 #[cfg(feature = "discord")]
 fn spawn_model_capability_audit(config: &crate::config::CharacterConfig) {
-    let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
     // The catalog is OpenRouter's: nothing to audit for custom-endpoint slots.
     let slots = config.openrouter_slots();
+    // An OpenRouter slot may carry its key under its own `api_key_env`.
+    let api_key = std::env::var("OPENROUTER_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            slots
+                .values()
+                .filter_map(|slot| config.slot_endpoint(slot).api_key_env)
+                .find_map(|name| std::env::var(name).ok().filter(|k| !k.is_empty()))
+        })
+        .unwrap_or_default();
     if api_key.is_empty() || slots.is_empty() {
         return;
     }
