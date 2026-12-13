@@ -13,6 +13,7 @@ Trust model is single-operator: the admin running the bot has full access to eve
 ## Transport & network
 
 - All external API calls (Deepgram, Cartesia, Azure Speech, OpenRouter, Twitch) use TLS (HTTPS / WSS). Never downgrade to plaintext.
+- One exception, by operator choice: `[llm].base_url` may be a plain `http://` address for a model server on the operator's own machine or LAN. Prompts then cross that network unencrypted, so keep it to a network you control and use `https://` for anything routed further.
 
 ## Logging & error handling
 

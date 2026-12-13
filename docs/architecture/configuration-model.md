@@ -9,7 +9,7 @@ Secrets and install selector the host needs to run the bot at all. Set
 by the admin, never exposed through Discord.
 
 - `DISCORD_BOT` — Discord bot token
-- `OPENROUTER_API_KEY` — shared across every LLM call site
+- `OPENROUTER_API_KEY` — shared across every LLM call site that uses OpenRouter (optional when every client has a [custom endpoint](#custom-openai-compatible-endpoints))
 - `CARTESIA_API_KEY` — Cartesia TTS (required when `[tts].provider="cartesia"`, the default)
 - `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` — Azure Speech TTS (required when `[tts].provider="azure"`; needs the `azure-tts` build feature)
 - `DEEPGRAM_API_KEY` — Deepgram STT credential. Every other Deepgram knob lives in `[providers.stt.deepgram]`. Full list: [Tuning — STT — Deepgram](tuning.md#stt-deepgram).
@@ -294,6 +294,54 @@ remove the key (it defaults to false) or set [llm.<slot>].think_prepend = false
 
 Remove the key rather than flipping it; the default is the only supported
 value.
+
+### Custom OpenAI-compatible endpoints
+
+Every LLM client talks to OpenRouter unless told otherwise. A slot, or the
+whole familiar, can instead use any server that speaks the OpenAI
+chat-completions API (vLLM, llama.cpp, a gateway):
+
+```toml
+[llm]
+base_url       = "http://10.0.0.2:8081/v1"   # default for every slot + image client
+image_base_url = "https://other/v1"          # optional: image clients only
+api_key_env    = "LOCAL_LLM_KEY"             # optional: env var NAME, never the key
+image_api_key_env = "OTHER_KEY"            # optional: key for the image clients
+
+[llm.prose]
+model              = "qwen"
+base_url           = "http://10.0.0.2:8081/v1"   # per-slot override
+reminder_placement = "before_user"
+```
+
+| Key | Where | Meaning |
+|---|---|---|
+| `base_url` | `[llm]`, `[llm.<slot>]` | `http://` or `https://` URL ending in the API root (usually `/v1`). Slot value wins over the shared one; neither set means OpenRouter. |
+| `image_base_url` | `[llm]` | Endpoint for `image_description_model` and `image_caption_model`, ahead of `[llm].base_url`. |
+| `api_key_env` | `[llm]`, `[llm.<slot>]` | Name of the environment variable holding the key. The `[llm]` one belongs to the `[llm]` host: a slot with its own `base_url`, and the image clients under `image_base_url`, do not inherit it and name their own. A named variable that is unset is a startup error. Unset: `OPENROUTER_API_KEY` on OpenRouter, no `Authorization` header on a custom endpoint. |
+| `image_api_key_env` | `[llm]` | Name of the environment variable holding the key for the image clients, ahead of `[llm].api_key_env`. |
+| `reminder_placement` | `[llm.<slot>]` | `"trailing"` (default) sends the final reminder as the last message. `"before_user"` sends it directly before the user turn it follows, for chat templates (Qwen's) that mishandle a conversation ending on a `system` message. |
+
+What changes on a custom endpoint:
+
+- Streamed token usage is requested with `stream_options.include_usage`
+  (OpenRouter's `usage.include` is accepted by local servers and then
+  ignored).
+- `reasoning = "off"` is sent as `{"effort": "none"}`.
+- `provider_order` / `provider_allow_fallbacks` are OpenRouter routing and
+  are ignored with one warning. A familiar inherits them from `_default`
+  and cannot unset a list, so this is never an error.
+- The slot is left out of the [startup model diagnostics](#startup-model-diagnostics)
+  and of `multimodal` auto-detection: the catalog describes OpenRouter's
+  models, not yours. Set `multimodal` explicitly.
+- `OPENROUTER_API_KEY` is required only while at least one client still
+  resolves to OpenRouter.
+
+`reminder_placement = "before_user"` moves one message on the wire and
+nothing else: the reminder's text, the stored history and the order every
+other slot sends are unchanged. When the message before the reminder is
+not a user turn (two voice speakers overlapped), it goes in front of the
+nearest earlier user turn.
 
 ### Startup model diagnostics
 

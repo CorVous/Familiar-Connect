@@ -41,12 +41,19 @@ pub struct ConfigError(pub String);
 /// Canonical LLM call-site slot names.
 pub const LLM_SLOT_NAMES: [&str; 3] = ["fast", "prose", "background"];
 /// `[llm]` keys that are shared settings, not slot tables.
-const LLM_SHARED_KEYS: [&str; 4] = [
+const LLM_SHARED_KEYS: [&str; 8] = [
     "image_description_model",
     "image_caption_model",
     "image_description_reasoning",
     "max_concurrent_requests",
+    "base_url",
+    "api_key_env",
+    "image_base_url",
+    "image_api_key_env",
 ];
+/// `[llm.<slot>].reminder_placement` values: where the trailing reminder
+/// (the last non-leading `system` message) goes on the wire.
+pub const REMINDER_PLACEMENTS: [&str; 2] = ["trailing", "before_user"];
 /// Canonical assembly-tier names.
 pub const BUDGET_TIER_NAMES: [&str; 3] = ["voice", "text", "background"];
 /// Allowed values for `[llm.<slot>].reasoning`.
@@ -69,7 +76,7 @@ const DEFAULT_PROJECTORS: [&str; 5] = [
     "reflection",
     "fact_supersede",
 ];
-const PROMPT_FIELDS: [&str; 15] = [
+const PROMPT_FIELDS: [&str; 16] = [
     "post_history_instructions",
     "image_description_constraints",
     "operating_mode_voice",
@@ -77,6 +84,7 @@ const PROMPT_FIELDS: [&str; 15] = [
     "voice_tool_ack",
     "shift_focus_coaching",
     "start_activity_description",
+    "silent_description",
     "rolling_summary_system",
     "reflection_system",
     "dossier_self_system",
@@ -153,6 +161,18 @@ pub struct LLMSlotConfig {
     /// auto-detect from the OpenRouter catalog, `Some(_)` = operator override
     /// detection must never contradict.
     pub multimodal: Option<bool>,
+    /// Per-slot OpenAI-compatible endpoint (`…/v1`, no trailing slash);
+    /// `None` inherits `[llm].base_url`, then OpenRouter.
+    pub base_url: Option<String>,
+    /// Name of the env var holding this slot's API key; `None` inherits
+    /// `[llm].api_key_env`. Unset everywhere: `OPENROUTER_API_KEY` on
+    /// OpenRouter, no key on a custom endpoint.
+    pub api_key_env: Option<String>,
+    /// `true` = `reminder_placement = "before_user"`: the trailing reminder is
+    /// sent directly before the user turn it follows, for chat templates that
+    /// mishandle a conversation ending on a `system` message. Default `false`
+    /// (`"trailing"`).
+    pub reminder_before_user: bool,
 }
 
 impl LLMSlotConfig {
@@ -181,6 +201,9 @@ impl Default for LLMSlotConfig {
             tool_calling: true,
             image_tools: false,
             multimodal: None,
+            base_url: None,
+            api_key_env: None,
+            reminder_before_user: false,
         }
     }
 }
@@ -737,6 +760,10 @@ pub struct CharacterConfig {
     pub shift_focus_coaching: String,
     /// Roleplay guidance carried by `start_activity`'s tool description.
     pub start_activity_description: String,
+    /// `[prompt].silent_description`: model-facing description of the
+    /// `silent` tool. Empty keeps the built-in wording — how firmly a model
+    /// needs telling when to stay quiet is model-specific.
+    pub silent_description: String,
     /// Static rolling-summary instruction text.
     pub rolling_summary_system: String,
     /// Static reflection persona (the reply contract stays in code).
@@ -770,6 +797,18 @@ pub struct CharacterConfig {
     /// description client (same levels as a slot's `reasoning`); `None` =
     /// provider default.
     pub image_description_reasoning: Option<String>,
+    /// `[llm].base_url`: OpenAI-compatible endpoint every slot and both image
+    /// clients default to. `None` = OpenRouter.
+    pub llm_base_url: Option<String>,
+    /// `[llm].api_key_env`: env var name holding the key for clients that do
+    /// not name their own.
+    pub llm_api_key_env: Option<String>,
+    /// `[llm].image_base_url`: endpoint for the two image clients, ahead of
+    /// `[llm].base_url`.
+    pub llm_image_base_url: Option<String>,
+    /// `[llm].image_api_key_env`: environment variable holding the key for
+    /// the image clients, ahead of `[llm].api_key_env`.
+    pub llm_image_api_key_env: Option<String>,
     /// Process-wide cap on concurrent LLM requests.
     pub llm_max_concurrent_requests: i64,
     /// Attentional unread-nudge controls.
@@ -778,6 +817,99 @@ pub struct CharacterConfig {
     pub tools: ToolsConfig,
     /// Live-call roster knobs.
     pub voice: VoiceConfig,
+}
+
+/// Where one LLM client sends its requests, resolved from config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmEndpoint {
+    /// Custom OpenAI-compatible base URL; `None` = OpenRouter.
+    pub base_url: Option<String>,
+    /// Env var naming the API key; `None` = the endpoint's default.
+    pub api_key_env: Option<String>,
+}
+
+impl LlmEndpoint {
+    /// Whether this client talks to OpenRouter (no custom `base_url`).
+    #[must_use]
+    pub const fn is_openrouter(&self) -> bool {
+        self.base_url.is_none()
+    }
+}
+
+impl CharacterConfig {
+    /// Endpoint for a call-site slot: slot value, then `[llm]`, then OpenRouter.
+    #[must_use]
+    pub fn slot_endpoint(&self, slot: &LLMSlotConfig) -> LlmEndpoint {
+        LlmEndpoint {
+            base_url: slot.base_url.clone().or_else(|| self.llm_base_url.clone()),
+            // The shared key belongs to the shared host: a slot that names
+            // its own `base_url` never inherits it.
+            api_key_env: slot.api_key_env.clone().or_else(|| {
+                slot.base_url
+                    .is_none()
+                    .then(|| self.llm_api_key_env.clone())
+                    .flatten()
+            }),
+        }
+    }
+
+    /// Endpoint for the two image clients: `[llm].image_base_url`, then
+    /// `[llm].base_url`, then OpenRouter.
+    #[must_use]
+    pub fn image_endpoint(&self) -> LlmEndpoint {
+        LlmEndpoint {
+            base_url: self
+                .llm_image_base_url
+                .clone()
+                .or_else(|| self.llm_base_url.clone()),
+            // As for slots: the shared key goes only to the shared host.
+            api_key_env: self.llm_image_api_key_env.clone().or_else(|| {
+                self.llm_image_base_url
+                    .is_none()
+                    .then(|| self.llm_api_key_env.clone())
+                    .flatten()
+            }),
+        }
+    }
+
+    /// The slots whose requests go to OpenRouter — the only ones its model
+    /// catalog can say anything about. A local model id may collide with an
+    /// OpenRouter id, so custom-endpoint slots are never audited or
+    /// auto-detected against it.
+    #[must_use]
+    pub fn openrouter_slots(&self) -> BTreeMap<String, LLMSlotConfig> {
+        self.llm
+            .iter()
+            .filter(|(_, slot)| self.slot_endpoint(slot).is_openrouter())
+            .map(|(name, slot)| (name.clone(), slot.clone()))
+            .collect()
+    }
+
+    /// Whether any client of this run (slot or image) talks to OpenRouter.
+    #[must_use]
+    pub fn uses_openrouter(&self) -> bool {
+        self.llm_endpoints().iter().any(LlmEndpoint::is_openrouter)
+    }
+
+    /// Whether any client would send `OPENROUTER_API_KEY`: it talks to
+    /// OpenRouter and names no `api_key_env` of its own.
+    #[must_use]
+    pub fn needs_openrouter_api_key(&self) -> bool {
+        self.llm_endpoints()
+            .iter()
+            .any(|e| e.is_openrouter() && e.api_key_env.is_none())
+    }
+
+    /// Every endpoint a run will build a client for: the three slots plus the
+    /// image clients whose model is set.
+    #[must_use]
+    pub fn llm_endpoints(&self) -> Vec<LlmEndpoint> {
+        let mut out: Vec<LlmEndpoint> = self.llm.values().map(|s| self.slot_endpoint(s)).collect();
+        if !self.image_description_model.is_empty() || !self.image_caption_model.is_empty() {
+            out.push(self.image_endpoint());
+        }
+        out
+    }
 }
 
 impl Default for CharacterConfig {
@@ -808,6 +940,7 @@ impl Default for CharacterConfig {
             voice_tool_ack: String::new(),
             shift_focus_coaching: String::new(),
             start_activity_description: String::new(),
+            silent_description: String::new(),
             rolling_summary_system: String::new(),
             reflection_system: String::new(),
             dossier_self_system: String::new(),
@@ -822,6 +955,10 @@ impl Default for CharacterConfig {
             image_description_model: String::new(),
             image_caption_model: String::new(),
             image_description_reasoning: None,
+            llm_base_url: None,
+            llm_api_key_env: None,
+            llm_image_base_url: None,
+            llm_image_api_key_env: None,
             llm_max_concurrent_requests: 4,
             focus: FocusConfig::default(),
             tools: ToolsConfig::default(),
@@ -1061,6 +1198,11 @@ fn parse_character_config(
             )));
         }
     };
+    let llm_base_url = parse_base_url("[llm].base_url", llm_raw.get("base_url"))?;
+    let llm_image_base_url = parse_base_url("[llm].image_base_url", llm_raw.get("image_base_url"))?;
+    let llm_api_key_env = parse_env_name("[llm].api_key_env", llm_raw.get("api_key_env"))?;
+    let llm_image_api_key_env =
+        parse_env_name("[llm].image_api_key_env", llm_raw.get("image_api_key_env"))?;
     let mut llm_slots_raw = Table::new();
     for (k, v) in llm_raw {
         if !LLM_SHARED_KEYS.contains(&k.as_str()) {
@@ -1163,6 +1305,7 @@ fn parse_character_config(
         voice_tool_ack: prompt.voice_tool_ack,
         shift_focus_coaching: prompt.shift_focus_coaching,
         start_activity_description: prompt.start_activity_description,
+        silent_description: prompt.silent_description,
         rolling_summary_system: prompt.rolling_summary_system,
         reflection_system: prompt.reflection_system,
         dossier_self_system: prompt.dossier_self_system,
@@ -1177,6 +1320,10 @@ fn parse_character_config(
         image_description_model,
         image_caption_model,
         image_description_reasoning,
+        llm_base_url,
+        llm_api_key_env,
+        llm_image_base_url,
+        llm_image_api_key_env,
         llm_max_concurrent_requests,
         focus,
         tools,
@@ -1723,6 +1870,26 @@ fn parse_llm_slots(raw: &Table) -> Result<BTreeMap<String, LLMSlotConfig>, Confi
         }
         let image_tools = field_bool(section, &prefix, "image_tools", false)?;
         let multimodal = field_bool_opt(section, &prefix, "multimodal")?;
+        let base_url = parse_base_url(&format!("{prefix}.base_url"), section.get("base_url"))?;
+        let api_key_env =
+            parse_env_name(&format!("{prefix}.api_key_env"), section.get("api_key_env"))?;
+        let reminder_before_user = match section.get("reminder_placement") {
+            None => false,
+            Some(Value::String(s)) if s == "trailing" => false,
+            Some(Value::String(s)) if s == "before_user" => true,
+            Some(Value::String(s)) => {
+                return Err(ConfigError(format!(
+                    "{prefix}.reminder_placement '{s}' unknown; valid options: {}",
+                    sorted_join(&REMINDER_PLACEMENTS)
+                )));
+            }
+            Some(other) => {
+                return Err(ConfigError(format!(
+                    "{prefix}.reminder_placement must be a string, got {}",
+                    value_type_name(other)
+                )));
+            }
+        };
         slots.insert(
             name.clone(),
             LLMSlotConfig {
@@ -1738,10 +1905,65 @@ fn parse_llm_slots(raw: &Table) -> Result<BTreeMap<String, LLMSlotConfig>, Confi
                 tool_calling,
                 image_tools,
                 multimodal,
+                base_url,
+                api_key_env,
+                reminder_before_user,
             },
         );
     }
     Ok(slots)
+}
+
+/// Parse an optional endpoint URL (`[llm].base_url` and friends).
+///
+/// Must be an `http://` or `https://` URL with a host; one trailing `/` is
+/// stripped so `{base_url}/chat/completions` never doubles it.
+fn parse_base_url(label: &str, value: Option<&Value>) -> Result<Option<String>, ConfigError> {
+    let s = match value {
+        None => return Ok(None),
+        Some(Value::String(s)) => s.trim(),
+        Some(other) => {
+            return Err(ConfigError(format!(
+                "{label} must be a string, got {}",
+                value_type_name(other)
+            )));
+        }
+    };
+    let rest = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return Err(ConfigError(format!(
+            "{label} must be an http:// or https:// URL, got '{s}'"
+        )));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.is_empty() || rest.contains(char::is_whitespace) {
+        return Err(ConfigError(format!(
+            "{label} must be an http:// or https:// URL with a host, got '{s}'"
+        )));
+    }
+    Ok(Some(s.strip_suffix('/').unwrap_or(s).to_owned()))
+}
+
+/// Parse an optional environment-variable NAME (`api_key_env`): the key
+/// itself never lives in config.
+fn parse_env_name(label: &str, value: Option<&Value>) -> Result<Option<String>, ConfigError> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(s))
+            if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            Ok(Some(s.clone()))
+        }
+        Some(Value::String(s)) => Err(ConfigError(format!(
+            "{label} must name an environment variable (letters, digits, '_'), got '{s}'"
+        ))),
+        Some(other) => Err(ConfigError(format!(
+            "{label} must be a string, got {}",
+            value_type_name(other)
+        ))),
+    }
 }
 
 fn parse_tts_config(raw: &Table) -> Result<TTSConfig, ConfigError> {
@@ -2565,6 +2787,7 @@ struct PromptFields {
     voice_tool_ack: String,
     shift_focus_coaching: String,
     start_activity_description: String,
+    silent_description: String,
     rolling_summary_system: String,
     reflection_system: String,
     dossier_self_system: String,
@@ -2595,6 +2818,7 @@ fn parse_prompt_config(raw: &Table) -> Result<PromptFields, ConfigError> {
         voice_tool_ack: get("voice_tool_ack")?,
         shift_focus_coaching: get("shift_focus_coaching")?,
         start_activity_description: get("start_activity_description")?,
+        silent_description: get("silent_description")?,
         rolling_summary_system: get("rolling_summary_system")?,
         reflection_system: get("reflection_system")?,
         dossier_self_system: get("dossier_self_system")?,

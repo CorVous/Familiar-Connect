@@ -124,7 +124,14 @@ Locations verified against the current tree. Paths are under
    (`stream_bare_inner`, #221) and the text agentic loop's delta hook — latching
    `Suppress` on a leaked tool-call prefix (`classify_leading_leak`), logged
    `decision=leaked_tool_suppressed`, and `Silent` on a leaked `silent(` call,
-   logged `decision=silent`. *Prevents:* speaking / posting a leaked
+   logged `decision=silent`. The shapes a local Qwen writes when its `silent`
+   call lands in the text are silence too: `silent {…}` (brace form), the
+   tool's bare arguments as the whole reply (`{"reasoning": …}`, or an object
+   leading with `"silent": true`), and a `<tool_call>` block that names
+   `silent`. The return-time strip removes a leaked `<tool_call>` block from
+   a text reply as well, and the text loop judges each message of a turn
+   afresh, so a leak beside a look-first call cannot silence the reply after
+   it. *Prevents:* speaking / posting a leaked
    `<invoke>` / `silent(` / `<tool_call>` block, or the
    `CALL:default_api:<tool>{…}` / `callable:…` text Gemini returns when it
    fails to emit a structured call (silent when it names `silent`, suppressed

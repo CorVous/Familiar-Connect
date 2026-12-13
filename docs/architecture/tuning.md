@@ -51,7 +51,7 @@ Set in `.env` or the host environment. Never log them.
 | Var | Purpose |
 |---|---|
 | `DISCORD_BOT` | Discord bot token. |
-| `OPENROUTER_API_KEY` | Shared across every LLM call site. |
+| `OPENROUTER_API_KEY` | Shared across every LLM call site that uses OpenRouter. Optional when every client has a custom `base_url`. |
 | `DEEPGRAM_API_KEY` | STT credential. |
 | `FAMILIAR_ID` | Character folder under the familiars root. Overridable by `--familiar`. |
 
@@ -640,7 +640,13 @@ think_prepend            = false            # optional, default false (only fals
 tool_calling             = true             # optional, default true (only true)
 image_tools              = false            # optional, default false
 multimodal               = false            # optional, default false
+base_url                 = "http://10.0.0.2:8081/v1"  # optional, custom endpoint
+api_key_env              = "LOCAL_LLM_KEY"  # optional, env var NAME holding the key
+reminder_placement       = "before_user"    # optional, "trailing" (default) | "before_user"
 ```
+
+`base_url`, `api_key_env` and `reminder_placement` are covered under
+[Custom OpenAI-compatible endpoints](configuration-model.md#custom-openai-compatible-endpoints).
 
 ### Sampling knobs (`top_p` / `top_k` / `presence_penalty`)
 
@@ -657,7 +663,9 @@ otherwise.
 Maps to OpenRouter's `reasoning` parameter:
 
 - `"off"` → `reasoning.exclude = true` (suppress thinking even on
-  models that reason by default, like GLM 5.1).
+  models that reason by default, like GLM 5.1). On a custom `base_url`
+  it is sent as `reasoning.effort = "none"` instead: local servers read
+  `exclude` as "think, but hide it".
 - `"none"` → `reasoning.effort = "none"` (disable thinking generation
   entirely — the no-think mode for hybrid-reasoning models like
   Qwen3.6).

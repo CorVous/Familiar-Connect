@@ -468,3 +468,144 @@ async fn loop_max_iterations_caps_agentic_loop() {
     .unwrap();
     assert_eq!(llm.call_count(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Leak shapes of a local Qwen (a `silent` call that lands in the text)
+// ---------------------------------------------------------------------------
+
+/// The call written as text is still her choosing silence: nothing is posted
+/// and the leaked text never reaches history, where she would copy it.
+#[tokio::test]
+async fn local_model_silent_leaks_yield_a_silent_turn() {
+    for leak in [
+        "silent\n{\n  \"reasoning\": \"Not aimed at me.\"\n}",
+        "{\"reasoning\": \"Directly addressed; must answer.\", \"silent\": true}",
+        "<tool_call>\n{\"name\": \"silent\", \"arguments\": {\"reasoning\": \"x\"}}\n</tool_call>",
+    ] {
+        // Whole, and split mid-token as a stream delivers it.
+        let (head, tail) = leak.split_at(4);
+        for deltas in [vec![leak], vec![head, tail]] {
+            let s = store();
+            let mut reg = ToolRegistry::new();
+            reg.register(familiar_connect::tools::silent::build_silent_tool())
+                .unwrap();
+            let mut script: Vec<_> = deltas.iter().map(|d| text_delta(d)).collect();
+            script.push(finish("stop"));
+            let llm = Arc::new(ScriptedToolLlm::new(vec![script]));
+            let send = Arc::new(CapturingSend::new());
+            let r = responder_with_tools(
+                Arc::clone(&s),
+                Arc::clone(&llm),
+                send.clone(),
+                Arc::new(reg),
+            );
+            r.handle(
+                &discord_text_event(text_payload(42, "chatter"), "e-1"),
+                &bus(),
+            )
+            .await
+            .unwrap();
+            assert!(send.calls().is_empty(), "{leak}: {:?}", send.calls());
+            assert_eq!(llm.call_count(), 1, "{leak}: a silent leak is not retried");
+            let turns = s.sync().recent("fam", 42, 20, None, None).unwrap();
+            let roles: Vec<&str> = turns.iter().map(|t| t.role.as_str()).collect();
+            assert_eq!(roles, ["user"], "{leak}");
+        }
+    }
+}
+
+/// A leak written beside a look-first call belongs to that message only: the
+/// reply she writes after the result is still posted, and the leak is never
+/// recorded.
+#[tokio::test]
+async fn a_leak_beside_a_look_does_not_silence_the_reply_after_it() {
+    for leak in [
+        "{\"reasoning\": \"Checking first.\", \"silent\": false}",
+        "silent\n{\"reasoning\": \"Checking first.\"}",
+    ] {
+        let s = store();
+        let mut reg = ToolRegistry::new();
+        let handler = FnHandler(|_args: Value, _ctx: ToolContext| async move {
+            Ok(ToolOutput::Text("three unread".to_owned()))
+        });
+        reg.register(Tool::new("peek", "", json!({}), Arc::new(handler)).look_first())
+            .unwrap();
+        let llm = Arc::new(ScriptedToolLlm::new(vec![
+            vec![
+                text_delta(leak),
+                tc_delta("c1", "peek", json!({})),
+                finish("tool_calls"),
+            ],
+            vec![
+                text_delta("Three of you, and all shouting."),
+                finish("stop"),
+            ],
+        ]));
+        let send = Arc::new(CapturingSend::new());
+        let r = responder_with_tools(Arc::clone(&s), llm, send.clone(), Arc::new(reg));
+        r.handle(
+            &discord_text_event(text_payload(42, "what did I miss"), "e-1"),
+            &bus(),
+        )
+        .await
+        .unwrap();
+        let posted: Vec<String> = send.calls().into_iter().map(|c| c.1).collect();
+        assert_eq!(posted, ["Three of you, and all shouting."], "{leak}");
+        let turns = s.sync().recent("fam", 42, 20, None, None).unwrap();
+        assert!(
+            turns.iter().all(|t| !t.content.contains("Checking first")),
+            "{leak}: leak recorded"
+        );
+    }
+}
+
+/// The retry after an empty completion re-sends the conversation as it stood:
+/// no request may end on the empty assistant turn the first attempt produced.
+#[tokio::test]
+async fn empty_completion_retry_does_not_resend_the_empty_reply() {
+    let s = store();
+    let reg = Arc::new(ToolRegistry::new());
+    let llm = Arc::new(ScriptedToolLlm::new(vec![
+        vec![finish("stop")],
+        vec![text_delta("Better."), finish("stop")],
+    ]));
+    let send = Arc::new(CapturingSend::new());
+    let r = responder_with_tools(Arc::clone(&s), Arc::clone(&llm), send.clone(), reg);
+    r.handle(&discord_text_event(text_payload(42, "hi"), "e-1"), &bus())
+        .await
+        .unwrap();
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].len(), calls[1].len(), "same conversation re-sent");
+    assert_ne!(calls[1].last().unwrap().role, "assistant");
+    assert_eq!(send.calls()[0].1, "Better.");
+}
+
+/// A reply that is only a tool call leaked as text strips to nothing and is
+/// retried like an empty one: the leak is not re-sent as her own turn, and
+/// the retried reply gets a fresh leak check.
+#[tokio::test]
+async fn empty_completion_retry_does_not_resend_a_leaked_call() {
+    for leak in [
+        "<tool_call>\n{\"name\": \"read_channel\", \"arguments\": {}}\n</tool_call>",
+        "read_channel(channel_id=\"1\")",
+    ] {
+        let s = store();
+        let reg = Arc::new(ToolRegistry::new());
+        let llm = Arc::new(ScriptedToolLlm::new(vec![
+            vec![text_delta(leak), finish("stop")],
+            vec![text_delta("Better."), finish("stop")],
+        ]));
+        let send = Arc::new(CapturingSend::new());
+        let r = responder_with_tools(Arc::clone(&s), Arc::clone(&llm), send.clone(), reg);
+        r.handle(&discord_text_event(text_payload(42, "hi"), "e-1"), &bus())
+            .await
+            .unwrap();
+        let calls = llm.calls();
+        assert_eq!(calls.len(), 2, "{leak}");
+        assert_eq!(calls[0].len(), calls[1].len(), "{leak}: same conversation");
+        assert_ne!(calls[1].last().unwrap().role, "assistant", "{leak}");
+        assert_eq!(send.calls().len(), 1, "{leak}");
+        assert_eq!(send.calls()[0].1, "Better.", "{leak}");
+    }
+}

@@ -39,9 +39,7 @@ use serde_json::{Value, json};
 
 use crate::llm::{Content, LlmClient, LlmDelta, Message};
 use crate::log_style as ls;
-use crate::silence::{
-    LeadingLeak, classify_leading_leak, leads_with_tool_call_block, strip_leading_thought_marker,
-};
+use crate::silence::{LeadingLeak, classify_leading_leak, strip_leading_thought_marker};
 use crate::tools::registry::{
     Tool, ToolContext, ToolOutput, ToolRegistry, asks_for_silence, opts_into_speech,
 };
@@ -118,6 +116,11 @@ pub trait AgenticHooks: Send + Sync {
 static INVOKE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<(?:\w+:)?invoke\b.*?</(?:\w+:)?invoke>").expect("valid regex")
 });
+/// A whole leaked `<tool_call>…</tool_call>` block; one the model never
+/// closed runs to the end of the text.
+static TOOL_CALL_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<(?:\w+:)?tool_call\b.*?(?:</(?:\w+:)?tool_call>|\z)").expect("valid regex")
+});
 static LEADING_THINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)^\s*(?:<think>.*?</think>|</think>)\s*").expect("valid regex")
 });
@@ -141,7 +144,14 @@ fn strip_leaked_tool_calls(content: &str) -> (String, bool) {
             let cleaned = INVOKE_BLOCK_RE.replace_all(content, "").trim().to_owned();
             (cleaned, silent)
         }
-        Some(LeadingLeak::CallSilent) => (String::new(), true),
+        Some(LeadingLeak::CallSilent | LeadingLeak::JsonSilentArgs) => (String::new(), true),
+        Some(LeadingLeak::ToolCallBlock { silent }) => {
+            let cleaned = TOOL_CALL_BLOCK_RE
+                .replace_all(content, "")
+                .trim()
+                .to_owned();
+            (cleaned, silent)
+        }
         Some(LeadingLeak::CallTool) => (String::new(), false),
         Some(LeadingLeak::ApiCall { silent }) => (String::new(), silent),
         None => (content.to_owned(), false),
@@ -159,16 +169,10 @@ pub(crate) fn guard_leaked_content(content: &str) -> String {
     strip_leaked_tool_calls(&stripped).0
 }
 
-/// The text a tool-call turn records: the guarded text, and nothing at all
-/// when what is left leads with a leaked `<tool_call …>` block (the form the
-/// streaming gate suppresses whole and the return-time strip leaves alone).
+/// The text a tool-call turn records: the guarded text, with every leaked
+/// call form (a `<tool_call …>` block included, closed or cut off) stripped.
 fn recorded_text(content: &str) -> String {
-    let cleaned = guard_leaked_content(content);
-    if leads_with_tool_call_block(&cleaned) {
-        String::new()
-    } else {
-        cleaned
-    }
+    guard_leaked_content(content)
 }
 
 /// The iteration's tool calls as a JSON array, for the call mirror.
@@ -217,9 +221,20 @@ pub fn tool_content_as_text(content: &Content) -> String {
 /// silence is the default and stays it.
 #[must_use]
 pub fn calls_opt_into_speech(tool_calls: &[Value]) -> bool {
+    // `silent` is the one call that cannot opt into speech, whatever
+    // arguments a model invents for it.
     tool_calls
         .iter()
-        .any(|tc| call_args(tc).as_ref().is_some_and(opts_into_speech))
+        .any(|tc| !is_named(tc, "silent") && call_args(tc).as_ref().is_some_and(opts_into_speech))
+}
+
+/// Whether a wire-shape tool call names the tool `name`.
+fn is_named(tool_call: &Value, name: &str) -> bool {
+    tool_call
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        == Some(name)
 }
 
 /// Whether any call in `tool_calls` makes the turn silent by default.
@@ -501,9 +516,6 @@ pub async fn agentic_loop(
         // turn's final text), and a hook delivered and recorded it.
         let mut said_earlier = false;
         let mut delivered = false;
-        // This message's text is a leaked `<tool_call …>` block beside a look:
-        // the call written out twice, never something to say.
-        let mut leaked_beside_look = false;
         if !tool_calls.is_empty() {
             let silencing = calls_default_to_silence(&tool_calls, registry);
             silenced_by_call |= silencing;
@@ -514,8 +526,7 @@ pub async fn agentic_loop(
             // message has not moved the turn yet.
             if !silencing && (!silenced_by_call || speak_opt_in) {
                 let (said, silent_leak) = strip_leaked_tool_calls(&strip_think_artifacts(&content));
-                leaked_beside_look = leads_with_tool_call_block(&said);
-                if !silent_leak && !leaked_beside_look && !said.trim().is_empty() {
+                if !silent_leak && !said.trim().is_empty() {
                     let said = EarlierText {
                         text: said,
                         shifted_to: ctx.shifted_to(),
@@ -602,13 +613,9 @@ pub async fn agentic_loop(
         }
 
         // Text already said ahead of a look is not the final text as well: a
-        // turn cut off at the iteration cap must not say it twice. Nor does a
-        // leaked block beside a look become the reply there.
-        last_content = if said_earlier || leaked_beside_look {
-            String::new()
-        } else {
-            content
-        };
+        // turn cut off at the iteration cap must not say it twice. (A leaked
+        // block beside a look is stripped from it at return.)
+        last_content = if said_earlier { String::new() } else { content };
         if tool_calls.is_empty() {
             break;
         }
@@ -791,5 +798,74 @@ mod tests {
             json!({"type": "image_url", "image_url": {"url": "data:..."}}),
         ]);
         assert_eq!(tool_content_as_text(&blocks), "a cat");
+    }
+}
+
+/// Return-time handling of the leak shapes a local Qwen produces.
+#[cfg(test)]
+mod local_model_leak_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn brace_form_and_bare_arguments_are_silent_leaks() {
+        for leak in [
+            "silent\n{\n  \"reasoning\": \"not for me\"\n}",
+            "{\"reasoning\": \"Directly addressed; must answer.\", \"silent\": true}",
+        ] {
+            assert_eq!(
+                strip_leaked_tool_calls(leak),
+                (String::new(), true),
+                "{leak:?}"
+            );
+            assert_eq!(guard_leaked_content(leak), "");
+            assert_eq!(recorded_text(leak), "");
+        }
+    }
+
+    #[test]
+    fn tool_call_block_is_stripped_and_silent_when_it_names_silent() {
+        let silent = "<tool_call>\n{\"name\": \"silent\", \"arguments\": {\"reasoning\": \"x\"}}\n</tool_call>";
+        assert_eq!(strip_leaked_tool_calls(silent), (String::new(), true));
+        let other = "<tool_call>{\"name\": \"read_channel\"}</tool_call>\nLeave the pot, umu.";
+        assert_eq!(
+            strip_leaked_tool_calls(other),
+            ("Leave the pot, umu.".to_owned(), false)
+        );
+        // Never closed: everything after the tag is the block.
+        assert_eq!(
+            strip_leaked_tool_calls("<tool_call>{\"name\": \"shift_focus\""),
+            (String::new(), false)
+        );
+        assert_eq!(recorded_text(silent), "");
+    }
+
+    #[test]
+    fn brace_led_prose_is_untouched() {
+        let prose = "{shrugs} Leave the pot until morning, umu.";
+        assert_eq!(strip_leaked_tool_calls(prose), (prose.to_owned(), false));
+    }
+
+    fn call(name: &str, args: &Value) -> Value {
+        json!({ "id": "c1", "type": "function",
+                "function": { "name": name, "arguments": args.to_string() } })
+    }
+
+    /// `silent(silent: false)` asks to stay quiet and to speak at once; the
+    /// tool's own meaning wins.
+    #[test]
+    fn silent_cannot_opt_the_turn_into_speech() {
+        assert!(!calls_opt_into_speech(&[call(
+            "silent",
+            &json!({"reasoning": "x", "silent": false})
+        )]));
+        assert!(calls_opt_into_speech(&[call(
+            "set_alarm",
+            &json!({"silent": false})
+        )]));
+        assert!(calls_opt_into_speech(&[
+            call("silent", &json!({"silent": false})),
+            call("set_alarm", &json!({"silent": false})),
+        ]));
     }
 }

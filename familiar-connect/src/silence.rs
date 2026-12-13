@@ -29,8 +29,22 @@ static LEADING_INVOKE_RE: LazyLock<Regex> =
 static INVOKE_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<(?:\w+:)?invoke\b[^>]*\bname="([^"]+)""#).expect("valid regex")
 });
+/// `silent(…)`, and the brace form a local Qwen writes when it puts the call
+/// in text: `silent {"reasoning": …}` (often with a newline before the brace).
 static CALL_SILENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*silent\s*\(").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)^\s*silent\s*[({]").expect("valid regex"));
+/// The `silent` tool's arguments written out as the whole reply:
+/// `{"reasoning": "…"}`, or an object leading with `"silent": true` (the
+/// shared per-turn flag). Keyed on those two names so a reply that merely
+/// opens with a brace stays prose.
+static JSON_SILENT_ARGS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*\{\s*"(?:reasoning"\s*:|silent"\s*:\s*true\b)"#).expect("valid regex")
+});
+/// A `<tool_call>` block (Qwen's native call template) that names `silent`.
+static TOOL_CALL_SILENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)^\s*<(?:\w+:)?tool_call\b[^>]*>.*?"name"\s*:\s*"silent""#)
+        .expect("valid regex")
+});
 static CALL_TOOL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(read_channel|shift_focus)\s*\(").expect("valid regex"));
 /// Gemini's text rendering of a function call it failed to emit as one:
@@ -233,6 +247,13 @@ pub(crate) enum LeadingLeak {
     /// falls back to when it fails to emit a structured call. `silent` is true
     /// when it names the `silent` tool.
     ApiCall { silent: bool },
+    /// The `silent` tool's JSON arguments leaked as the reply itself
+    /// (`{"reasoning": …}`) — honoured as silence.
+    JsonSilentArgs,
+    /// A leaked `<tool_call>…</tool_call>` block, the template form a local
+    /// model writes when its call is not parsed. `silent` is true when the
+    /// block names the `silent` tool.
+    ToolCallBlock { silent: bool },
 }
 
 /// Classify a leaked tool call that *leads* `content`; `None` when `content`
@@ -248,6 +269,12 @@ pub(crate) fn classify_leading_leak(content: &str) -> Option<LeadingLeak> {
         Some(LeadingLeak::CallSilent)
     } else if CALL_TOOL_RE.is_match(content) {
         Some(LeadingLeak::CallTool)
+    } else if JSON_SILENT_ARGS_RE.is_match(content) {
+        Some(LeadingLeak::JsonSilentArgs)
+    } else if TOOL_CALL_RE.is_match(content) {
+        Some(LeadingLeak::ToolCallBlock {
+            silent: TOOL_CALL_SILENT_RE.is_match(content),
+        })
     } else {
         API_CALL_RE.captures(content).map(|c| LeadingLeak::ApiCall {
             silent: c[1].eq_ignore_ascii_case("silent"),
@@ -327,21 +354,22 @@ impl StreamGate {
         // latches before its `name="…"` attribute has fully streamed; for the
         // voice path suppress and silent are the same outcome (no audio, no
         // persisted turn), so an as-yet-unnamed invoke latches suppress.
+        // A `<tool_call …>` block latches the same way: its tool name streams
+        // after the opening tag, so mid-stream it is suppress, and the
+        // return-time strip settles whether it was `silent`.
         if let Some(leak) = classify_leading_leak(stripped) {
             let decision = match leak {
                 LeadingLeak::Invoke { silent: true }
                 | LeadingLeak::ApiCall { silent: true }
-                | LeadingLeak::CallSilent => StreamDecision::Silent,
+                | LeadingLeak::ToolCallBlock { silent: true }
+                | LeadingLeak::CallSilent
+                | LeadingLeak::JsonSilentArgs => StreamDecision::Silent,
                 LeadingLeak::Invoke { silent: false }
                 | LeadingLeak::ApiCall { silent: false }
+                | LeadingLeak::ToolCallBlock { silent: false }
                 | LeadingLeak::CallTool => StreamDecision::Suppress,
             };
             return self.latch(decision);
-        }
-        // Confirmed leaked `<tool_call …>` (streaming guard only; the
-        // return-time strip stays byte-identical and does not touch this form).
-        if TOOL_CALL_RE.is_match(stripped) {
-            return self.latch(StreamDecision::Suppress);
         }
         // Undecided: stay pending while the prefix could still complete a leak
         // token, otherwise it is genuine prose.
@@ -358,9 +386,42 @@ impl StreamGate {
 /// (that would let a leak reach TTS); ruling out prose a few chars late only
 /// costs a little time-to-first-audio.
 fn leak_prefix_possible(stripped: &str) -> bool {
+    if let Some(after) = stripped.strip_prefix('{') {
+        return json_silent_args_prefix_possible(after);
+    }
     stripped
         .strip_prefix('<')
         .map_or_else(|| call_prefix_possible(stripped), xml_prefix_possible)
+}
+
+/// Whether `after` (the text after a leading `{`) could still complete
+/// [`JSON_SILENT_ARGS_RE`]: a first key of `reasoning`, or `silent` with the
+/// value `true`. Anything else that opens with a brace is prose.
+fn json_silent_args_prefix_possible(after: &str) -> bool {
+    let after = after.trim_start();
+    if after.is_empty() {
+        return true;
+    }
+    let Some(key) = after.strip_prefix('"') else {
+        return false;
+    };
+    // Still typing the key.
+    if "reasoning".starts_with(key) || "silent".starts_with(key) {
+        return true;
+    }
+    // `"reasoning"` then optional space: the colon completes the match.
+    if let Some(rest) = key.strip_prefix("reasoning\"") {
+        return rest.trim_start().is_empty();
+    }
+    // `"silent"` then `: true`, still arriving.
+    let Some(rest) = key.strip_prefix("silent\"") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|v| "true".starts_with(v.trim_start()))
 }
 
 /// XML-family prefixes: `<[ns:]invoke`, `<[ns:]tool_call`.
@@ -923,5 +984,145 @@ mod tests {
         let mut g = StreamGate::new();
         assert_eq!(g.feed("   "), StreamDecision::Pending);
         assert_eq!(g.feed("silent(reasoning=x)"), StreamDecision::Silent);
+    }
+}
+
+/// Leak shapes a local Qwen writes when a `silent` call lands in the text.
+#[cfg(test)]
+mod local_model_leak_tests {
+    use super::*;
+
+    fn gate_run(deltas: &[&str]) -> StreamDecision {
+        let mut g = StreamGate::new();
+        let mut last = StreamDecision::Pending;
+        for d in deltas {
+            last = g.feed(d);
+        }
+        last
+    }
+
+    #[test]
+    fn classify_brace_form_silent_call() {
+        for leak in [
+            "silent{\"reasoning\": \"x\"}",
+            "silent\n{\n  \"reasoning\": \"not for me\"\n}",
+            "  Silent {",
+        ] {
+            assert_eq!(
+                classify_leading_leak(leak),
+                Some(LeadingLeak::CallSilent),
+                "{leak:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_bare_silent_arguments() {
+        for leak in [
+            "{\"reasoning\": \"Directly addressed.\", \"silent\": true}",
+            "{ \"reasoning\":\"x\"}",
+            "{\n  \"silent\": true,\n  \"reasoning\": \"x\"\n}",
+            "{\"silent\":true}",
+        ] {
+            assert_eq!(
+                classify_leading_leak(leak),
+                Some(LeadingLeak::JsonSilentArgs),
+                "{leak:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn brace_led_prose_and_other_json_stay_content() {
+        for prose in [
+            "{shrugs} Leave the pot until morning, umu.",
+            "{\"channel_id\": \"123\"}",
+            "{\"silent\": false, \"reasoning\": \"x\"}",
+            "{\"silently\": true}",
+            "{\"reasoning_notes\": 1}",
+            "Silent nights suit me, umu.",
+            "Silence {is} golden.",
+        ] {
+            assert_eq!(classify_leading_leak(prose), None, "{prose:?}");
+        }
+    }
+
+    #[test]
+    fn classify_tool_call_block_names_the_tool() {
+        assert_eq!(
+            classify_leading_leak(
+                "<tool_call>\n{\"name\": \"silent\", \"arguments\": {\"reasoning\": \"x\"}}\n</tool_call>"
+            ),
+            Some(LeadingLeak::ToolCallBlock { silent: true })
+        );
+        assert_eq!(
+            classify_leading_leak("<tool_call>{\"name\": \"read_channel\"}</tool_call>"),
+            Some(LeadingLeak::ToolCallBlock { silent: false })
+        );
+        // The name has not streamed yet.
+        assert_eq!(
+            classify_leading_leak("<tool_call>"),
+            Some(LeadingLeak::ToolCallBlock { silent: false })
+        );
+    }
+
+    #[test]
+    fn gate_brace_form_split_across_deltas_is_silent() {
+        assert_eq!(
+            gate_run(&["sil", "ent", "\n", "{", "\"reasoning\""]),
+            StreamDecision::Silent
+        );
+        // Still a prefix of the call: no decision yet.
+        assert_eq!(gate_run(&["silent", "\n"]), StreamDecision::Pending);
+    }
+
+    #[test]
+    fn gate_bare_arguments_split_across_deltas_is_silent() {
+        assert_eq!(
+            gate_run(&["{", "\"reas", "oning\"", ": \"x\"}"]),
+            StreamDecision::Silent
+        );
+        assert_eq!(
+            gate_run(&["{\n  \"sil", "ent\" ", ": tr", "ue}"]),
+            StreamDecision::Silent
+        );
+        for pending in [
+            &["{"][..],
+            &["{", " \"rea"],
+            &["{\"reasoning\""],
+            &["{\"silent\"", " :"],
+            &["{\"silent\": tr"],
+        ] {
+            assert_eq!(gate_run(pending), StreamDecision::Pending, "{pending:?}");
+        }
+    }
+
+    #[test]
+    fn gate_brace_led_prose_speaks() {
+        assert_eq!(gate_run(&["{", "shrugs} Fine."]), StreamDecision::Speak);
+        assert_eq!(gate_run(&["{\"channel_id\""]), StreamDecision::Speak);
+        assert_eq!(gate_run(&["{\"silent\": f"]), StreamDecision::Speak);
+        assert_eq!(gate_run(&["{\"silently"]), StreamDecision::Speak);
+        assert_eq!(
+            gate_run(&["Silent", " nights suit me."]),
+            StreamDecision::Speak
+        );
+    }
+
+    #[test]
+    fn gate_tool_call_block_is_never_spoken() {
+        // The gate latches on the first delta that settles the shape: a block
+        // whose name arrives later stays Suppress, one that names `silent` in
+        // the same delta is Silent. Either way nothing is spoken; the
+        // return-time strip settles what the turn records.
+        assert_eq!(gate_run(&["<tool", "_call>"]), StreamDecision::Suppress);
+        assert_eq!(
+            gate_run(&["<tool_call>", "{\"name\": \"silent\"}"]),
+            StreamDecision::Suppress
+        );
+        assert_eq!(
+            gate_run(&["<tool_call>{\"name\": \"silent\"}"]),
+            StreamDecision::Silent
+        );
     }
 }

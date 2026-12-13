@@ -741,3 +741,48 @@ fn capability_resolution_on_the_boot_path_is_local_only() {
     resolve_capabilities_from_cache(&mut slots, &cache);
     assert_eq!(slots["prose"].multimodal, Some(true));
 }
+
+// ---------------------------------------------------------------------------
+// Custom endpoints are outside the OpenRouter catalog's jurisdiction
+// ---------------------------------------------------------------------------
+
+/// A local model whose id happens to match a catalog entry is neither
+/// auto-detected nor audited: the catalog describes OpenRouter's copy.
+#[test]
+fn custom_endpoint_slots_are_not_resolved_or_audited_against_the_catalog() {
+    use crate::config::CharacterConfig;
+    use crate::model_diagnostics::cache::{resolve_config_from_cache, write_cache};
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("models.json");
+    let catalog = [caps("vendor/vl", &["text", "image"], &[])];
+    write_cache(&cache, &catalog, chrono::Utc::now()).unwrap();
+
+    let mut config = CharacterConfig::default();
+    config.llm.insert("fast".to_owned(), slot("vendor/vl"));
+    let mut local = slot("vendor/vl");
+    local.base_url = Some("http://10.0.0.2:8081/v1".to_owned());
+    config.llm.insert("prose".to_owned(), local);
+
+    resolve_config_from_cache(&mut config, &cache, false);
+    assert_eq!(config.llm["fast"].multimodal, Some(true));
+    assert_eq!(config.llm["prose"].multimodal, None, "left as configured");
+    assert!(config.llm["prose"].base_url.is_some(), "slot not clobbered");
+
+    // The audit gets the OpenRouter-backed slots only: the catalog entry has
+    // no `tools` parameter, which would be an ERROR for the local slot.
+    let audited = audit_slots(&config.openrouter_slots(), &catalog);
+    assert!(audited.mismatches.iter().all(|m| m.slot == "fast"));
+    assert!(audited.mismatches.iter().any(|m| m.slot == "fast"));
+
+    // A shared `[llm].base_url` moves every slot out of the catalog's reach.
+    let mut all_local = CharacterConfig {
+        llm_base_url: Some("http://10.0.0.2:8081/v1".to_owned()),
+        ..Default::default()
+    };
+    all_local.llm.insert("fast".to_owned(), slot("vendor/vl"));
+    resolve_config_from_cache(&mut all_local, &cache, true);
+    assert_eq!(all_local.llm["fast"].multimodal, None);
+    assert!(all_local.openrouter_slots().is_empty());
+}

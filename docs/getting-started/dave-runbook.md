@@ -76,7 +76,7 @@ Copy `.env.example` to `.env` and fill:
 | Var | Required for | Notes |
 |---|---|---|
 | `DISCORD_BOT` | always | Bot token. **Not** `DISCORD_BOT_TOKEN`. Missing → exit 1. |
-| `OPENROUTER_API_KEY` | always | LLM. Missing → exit 1. |
+| `OPENROUTER_API_KEY` | any `[llm]` client on OpenRouter (the default) | LLM. Missing → exit 1. Not needed when every client uses a custom `[llm].base_url`. |
 | `DEEPGRAM_API_KEY` | voice STT | Required when `[providers.stt].backend="deepgram"` (default). |
 | `CARTESIA_API_KEY` | TTS (default provider) | Byte-streaming playback. Missing → warning, text-only. |
 | `AZURE_SPEECH_KEY` + `AZURE_SPEECH_REGION` | TTS when `[tts].provider="azure"` | Needs an `azure-tts` build. Missing → exit 1. |

@@ -402,9 +402,12 @@ impl VoiceInner {
             && self.tool_context_factory.is_some()
             && self.llm.tool_calling_enabled();
 
-        // Head reminder INCLUDES the timestamp (asymmetric with text).
+        // No timestamp in the head reminder (same as text): it sits in the
+        // first system message, where a clock that ticks every minute would
+        // invalidate the provider's prefix cache for the whole prompt. The
+        // trailing reminder below carries the time.
         let reminder = FinalReminder::new("voice")
-            .display_tz(&self.display_tz)
+            .include_time(false)
             .tools_enabled(tool_mode)
             .render();
         let system = join_system(&prompt.system_prompt, &reminder);
@@ -618,6 +621,11 @@ impl VoiceInner {
             Ok(r) => r,
             Err(exc) => {
                 log_agentic_error(&exc);
+                // A leak seen before the stream failed is still worth a line
+                // (one cut off by a barge-in abort is not logged at all).
+                if hooks.state.lock().await.leaked() {
+                    self.log_leak(&scope.turn_id, channel_id);
+                }
                 return None;
             }
         };
@@ -627,8 +635,18 @@ impl VoiceInner {
         // turn as silent/empty so nothing is spoken or persisted. One that
         // followed speech was dropped on its own as it streamed; what was
         // said before it stands.
-        if st.leaked() && !st.spoke {
-            return None;
+        if st.leaked() {
+            // A leaked `silent` call leading the turn is her choosing
+            // silence. Any other leak, or one after speech has gone out, is
+            // a leak: the turn did (or meant to) respond.
+            if st.gate.decided() == Some(StreamDecision::Silent) && !st.spoke {
+                self.log_silent(&scope.turn_id, channel_id);
+            } else {
+                self.log_leak(&scope.turn_id, channel_id);
+            }
+            if !st.spoke {
+                return None;
+            }
         }
         // A silent turn (no call opted into speech) persists nothing — unless
         // audio already went out, which cannot be recalled: what was said has to
@@ -831,6 +849,17 @@ impl VoiceToolState {
         self.gate_open = false;
         self.msg_start = self.accumulated.len();
     }
+
+    /// A message judged a leak is complete and a tool is about to run: the
+    /// next message gets a fresh gate. Unlike [`Self::start_next_message`]
+    /// nothing was spoken, so `spoke` is left alone — a leak in the next
+    /// message still ends the turn silent.
+    fn start_message_after_leak(&mut self) {
+        self.drop_leaked_text();
+        self.gate = StreamGate::new();
+        self.gate_open = false;
+        self.msg_start = self.accumulated.len();
+    }
 }
 
 fn log_preempted(turn_id: &str) {
@@ -928,16 +957,13 @@ impl AgenticHooks for VoiceToolHooks<'_> {
                 // A leaked `silent` call leading the turn is her choosing
                 // silence. After speech has gone out it is a leak like any
                 // other: the turn did respond.
-                StreamDecision::Silent if !st.spoke => {
-                    self.inner.log_silent(&self.scope.turn_id, self.channel_id);
-                    st.drop_leaked_text();
-                    return;
-                }
                 StreamDecision::Silent | StreamDecision::Suppress => {
-                    // Leaked tool-call block (issue #109): drop the buffered
-                    // text; the latched gate decision keeps the rest of the
-                    // turn out of TTS and the persisted turn.
-                    self.inner.log_leak(&self.scope.turn_id, self.channel_id);
+                    // A leaked call (issue #109): drop the buffered text; the
+                    // latched gate decision keeps the rest of the message
+                    // out of TTS and the persisted turn. What it means for
+                    // the turn (her choosing silence, or a stray leak beside
+                    // a real call or after speech) is logged once the
+                    // message is complete.
                     st.drop_leaked_text();
                     return;
                 }
@@ -974,6 +1000,10 @@ impl AgenticHooks for VoiceToolHooks<'_> {
             }
             st.speak_opt_in || !st.saw_tool_calls
         };
+        // This message was a tool call leaked as text: nothing of it was said.
+        let mut was_leak = false;
+        // Something of this message went out as speech.
+        let mut spoke_this_message = false;
         {
             let mut st = self.state.lock().await;
             // This message is complete; the next one the model writes gets its
@@ -995,6 +1025,7 @@ impl AgenticHooks for VoiceToolHooks<'_> {
                 st.gate_open = true;
             }
             if st.gate_open {
+                spoke_this_message = true;
                 // `speak` is the single speakable gate; push the tail as-is.
                 let tail = st.streamer.flush();
                 st.pending.push_back(tail);
@@ -1005,6 +1036,15 @@ impl AgenticHooks for VoiceToolHooks<'_> {
                     self.inner.speak(&sentence, self.scope).await;
                 }
                 st.start_next_message();
+            } else if st.leaked() {
+                // A tool call leaked as text beside a real one: the leak was
+                // dropped as it streamed, and the reply written after the
+                // tool is a new message with its own check.
+                // Logged here, always: the gate is about to be reset, so the
+                // end of the turn can no longer tell there was one.
+                self.inner.log_leak(&self.scope.turn_id, self.channel_id);
+                was_leak = true;
+                st.start_message_after_leak();
             }
         }
         // Filler backstop: an imminent tool call with no spoken content →
@@ -1012,9 +1052,13 @@ impl AgenticHooks for VoiceToolHooks<'_> {
         // silent turn: nothing else will be said, so the filler would be the
         // only thing heard.
         // A leaked thought marker alone is not spoken content.
-        let wrote_nothing = strip_leading_thought_marker(&assistant.content_str())
-            .trim()
-            .is_empty();
+        // Nor is a tool call leaked as text: one the gate judged, or one in a
+        // message the gate never saw because the turn was muted until now.
+        let content = assistant.content_str();
+        let unmarked = strip_leading_thought_marker(&content);
+        let wrote_nothing = was_leak
+            || unmarked.trim().is_empty()
+            || (!spoke_this_message && guard_leaked_content(unmarked).trim().is_empty());
         if !calls.is_empty() && speaking && wrote_nothing {
             let phrase = self.inner.next_filler_phrase();
             if !phrase.is_empty() && !self.scope.is_cancelled() {
